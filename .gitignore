@@ -1,0 +1,22 @@
+/wandb
+/checkpoints
+/scripts/wandb
+/run.sh
+/scripts/__pycache__
+/scripts/equiformer_v2/__pycache__
+/benchmarks/__pycache__
+/benchmarks/training_results
+/data
+/datasets
+# /figures
+/benchmarks/training_results*
+
+
+/graphs*
+
+/*.png
+/*.txt
+/*.out
+/*.tar
+/*.tar.gz
+
