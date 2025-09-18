@@ -19,7 +19,7 @@ X(3)MAT is a 3-D periodic space sampling method, which decomposes large nanoporo
 
 2. Download and extract the `data` folder from 10.5281/zenodo.17151822
 
-3. Set up of the OCP library
+3. Set up of the OCP models library
 
     First clone the library.
     ```sh
