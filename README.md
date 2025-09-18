@@ -19,7 +19,17 @@ X(3)MAT is a 3-D periodic space sampling method, which decomposes large nanoporo
 
 2. Download and extract the `data` folder from 10.5281/zenodo.17151822
 
-3. Set up of the OCP models library
+3. Install the libaries:
+    ```sh
+    conda env create -f environment.yaml
+    ```
+
+    Noted that these libraries should be download at the specific versions accroding to your pytorch&CUDA version:
+    
+    `pyg_lib` `torch_scatter` `torch_sparse` `torch_cluster` `torch_spline_conv` `dgl`
+    
+
+4. Set up of the OCP models library
 
     First clone the library.
     ```sh
@@ -40,17 +50,6 @@ X(3)MAT is a 3-D periodic space sampling method, which decomposes large nanoporo
     Install the ocp library.
     ```sh
     python -m pip install -e .
-    ```
-
-
-4. Other libaries:
-    ```sh
-    pip install jupyterlab swanlab networkx numpy accelerate ase networkx pymatgen pandas lmdb e3nn opt-einsum opt-einsum-fx scikit-learn pymatgen-analysis-diffusion plotly kaleido torch_geometric "pydantic>=2" "torchdata==0.8.0" 
-    ```
-
-5. These libraies should be download accroding to your pytorch&CUDA version:
-    ```
-    pyg_lib torch_scatter torch_sparse torch_cluster torch_spline_conv dgl
     ```
 
 ## Usage & Scripts illustration
