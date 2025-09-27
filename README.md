@@ -59,7 +59,7 @@ X(3)MAT is a 3-D periodic space sampling method, which decomposes large nanoporo
 
 `scripts/x3mat_{task_name}.py`: Training script of the E3MAT use in one of the task in {zeolite N2 adosprtion, MOF N2 adsorption, MOF N2+CO2 mix adsorption, QMOF BandGap}. This should be launched by `accelerate launch scripts/x3mat_{task_name}.py`. The default parameter takes up 96G*2 GPU memory (H20 * 2)
 
-`scripts/x3mat_{task_name}_single_gpu.py`: Single GPU training script of the E3MAT use in one of the task in {zeolite N2 adosprtion, MOF N2 adsorption, MOF N2+CO2 mix adsorption, QMOF BandGap}. This should be launched by 
+`scripts/x3mat_{task_name}_single_gpu.py`: Single GPU training script of the E3MAT use in one of the task in {zeolite N2 adosprtion, MOF N2 adsorption, MOF N2+CO2 mix adsorption, QMOF BandGap}. This should be launched by `python scripts/x3mat_{task_name}_single_gpu.py`.
 
 `scripts/{task_name}_parity_plot.py`: Script for Reproducing the parity plots for zeolite&MOF notrigen adosprtion, MOF mix adsorption and QMOF band gap prodiction tasks 
 
