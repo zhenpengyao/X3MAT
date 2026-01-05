@@ -1,4 +1,9 @@
-from equiformer_v2 import EquiformerV2_OC20
+import os
+import json
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+os.environ["PYTHONHASHSEED"] = "42"
+
+from net import EquiformerV2_OC20
 import numpy as np
 from pymatgen.core import Structure
 from accelerate.utils import tqdm
@@ -7,16 +12,20 @@ from torch import nn
 from torch.utils.data import random_split
 from torch_geometric.data import Dataset, Data
 from torch_geometric.loader import DataLoader
-import os
-import json
 from data import MOFDataset
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
 import pandas as pd
+from sklearn.metrics import r2_score
+from sklearn.metrics import root_mean_squared_error, mean_absolute_percentage_error, mean_absolute_error
 from utils import shrink_structure
-from data import build_data_list_in_frac
+from data import build_pyg_data_one_site, build_data_list, build_data_list_in_frac
 from torch_geometric.data import Data, Batch
 import joblib
+
+torch.use_deterministic_algorithms(True, warn_only=True)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
 
 from accelerate import Accelerator
 accelerator = Accelerator()
@@ -56,19 +65,28 @@ device = accelerator.device
 
 model.to(device)
 
-torch.manual_seed(42)
-train_size = int(0.7 * len(dataset))
+seed = 1234
+
 test_size = int(0.15 * len(dataset))
-val_size = len(dataset) - test_size - train_size
-train_dataset, val_dataset, test_dataset = random_split(
-    dataset, [train_size, test_size, val_size]
+val_size = int(0.15 * len(dataset))
+train_size = len(dataset) - val_size - test_size
+
+generator_test = torch.Generator().manual_seed(1234) # FIX SEED
+trainval_data, test_dataset = random_split( # FIX
+    dataset,
+    [train_size+val_size, test_size],
+    generator=generator_test,
 )
 
-train_loader = DataLoader(
-    train_dataset, batch_size=1, shuffle=True, num_workers=0, pin_memory=True
+generator_trainval = torch.Generator().manual_seed(seed)
+train_dataset, val_dataset = random_split(
+    trainval_data,
+    [train_size, val_size],
+    generator=generator_trainval,
 )
+
 test_loader = DataLoader(
-    val_dataset, batch_size=1, shuffle=False, num_workers=0, pin_memory=True
+    test_dataset, batch_size=1, shuffle=False, num_workers=0, pin_memory=False
 )
 
 criterion = nn.MSELoss()
@@ -106,6 +124,14 @@ y_true_ = y_true
 y_pred_ = y_pred 
 
 y_pred_ = np.where(y_pred_ < 0, 0, y_pred_)
+
+MAE = mean_absolute_error(y_true_, y_pred_)
+R2 = r2_score(y_true_, y_pred_)
+RMSE = root_mean_squared_error(y_true_, y_pred_)
+MAPE = mean_absolute_percentage_error(y_true_, y_pred_)
+
+print("QMof test set results:")
+print(MAE, R2, RMSE, MAPE)
 
 print("y_true max", np.max(y_true_))
 

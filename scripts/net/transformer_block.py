@@ -30,7 +30,7 @@ from .so3 import (
     SO3_Linear, 
     SO3_LinearV2
 )
-from .radial_function import RadialFunction
+from .radial_function import RadialFunction, PolynomialEnvelope
 from .drop import (
     GraphDropPath, 
     EquivariantDropoutArraySphericalHarmonics
@@ -95,6 +95,7 @@ class SO2EquivariantGraphAttention(torch.nn.Module):
         use_gate_act=False, 
         use_sep_s2_act=True,
         alpha_drop=0.0,
+        env_cutoff=None,  # env_cutoff parameter for the envelope function
     ):
         super(SO2EquivariantGraphAttention, self).__init__()
         
@@ -112,6 +113,14 @@ class SO2EquivariantGraphAttention(torch.nn.Module):
         self.mappingReduced = mappingReduced
         self.SO3_grid = SO3_grid
         
+        self.env_cutoff = env_cutoff
+        if self.env_cutoff is not None:
+            self.envelope = PolynomialEnvelope(exponent=5)
+            self.lambda_mix = torch.nn.Parameter(torch.tensor([0.7], requires_grad=True))  # learnable mixing coefficient
+        else:
+            self.envelope = None
+            self.lambda_mix = None
+            
         # Create edge scalar (invariant to rotations) features
         # Embedding function of the atomic numbers
         self.max_num_elements = max_num_elements
@@ -235,7 +244,8 @@ class SO2EquivariantGraphAttention(torch.nn.Module):
         x,
         atomic_numbers,
         edge_distance,
-        edge_index
+        edge_index,
+        edge_distance_raw=None, 
     ):
         
         # Compute edge scalar features (invariant to rotations)
@@ -320,7 +330,17 @@ class SO2EquivariantGraphAttention(torch.nn.Module):
         # Attention weights * non-linear messages
         attn = x_message.embedding
         attn = attn.reshape(attn.shape[0], attn.shape[1], self.num_heads, self.attn_value_channels)
-        attn = attn * alpha
+        
+        # Compute envelope or pure attention weights
+        env = None
+        if self.envelope is not None and edge_distance_raw is not None:
+            dist_scaled = edge_distance_raw / self.env_cutoff
+            env = self.envelope(dist_scaled).view(-1, 1, 1, 1)
+            weight = self.lambda_mix[0] * env + (1 - self.lambda_mix[0]) * alpha
+            attn = attn * weight
+        else:
+            attn = attn * alpha
+        
         attn = attn.reshape(attn.shape[0], attn.shape[1], self.num_heads * self.attn_value_channels)
         x_message.embedding = attn
 
@@ -527,7 +547,8 @@ class TransBlockV2(torch.nn.Module):
 
         alpha_drop=0.0, 
         drop_path_rate=0.0, 
-        proj_drop=0.0
+        proj_drop=0.0,
+        env_cutoff=None,
     ):
         super(TransBlockV2, self).__init__()
 
@@ -556,6 +577,7 @@ class TransBlockV2(torch.nn.Module):
             use_gate_act=use_gate_act,
             use_sep_s2_act=use_sep_s2_act,
             alpha_drop=alpha_drop,
+            env_cutoff=env_cutoff,
         )
 
         self.drop_path = GraphDropPath(drop_path_rate) if drop_path_rate > 0. else None
@@ -588,7 +610,8 @@ class TransBlockV2(torch.nn.Module):
         atomic_numbers,
         edge_distance,
         edge_index,
-        batch           # for GraphDropPath
+        batch,           # for GraphDropPath
+        edge_distance_raw
     ):
 
         output_embedding = x
@@ -598,7 +621,8 @@ class TransBlockV2(torch.nn.Module):
         output_embedding = self.ga(output_embedding, 
             atomic_numbers,
             edge_distance,
-            edge_index)
+            edge_index,
+            edge_distance_raw=edge_distance_raw)
         
         if self.drop_path is not None:
             output_embedding.embedding = self.drop_path(output_embedding.embedding, batch)

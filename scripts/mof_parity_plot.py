@@ -1,11 +1,16 @@
+import os
+import json
+
+# ============ SETTINGS FOR REPRODUCIBILITY ============
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+os.environ["PYTHONHASHSEED"] = "42"
+
 import torch
 from torch.utils.data import random_split
 import numpy as np
 from pymatgen.core import Structure
-import os
 from data import MOFDataset
-import json
-from equiformer_v2 import EquiformerV2_OC20
+from net import EquiformerV2_OC20
 import joblib
 from torch_geometric.loader import DataLoader
 from torch_geometric.data import Data, Batch
@@ -15,6 +20,12 @@ from utils import shrink_structure
 from data import  build_data_list_in_frac
 
 import matplotlib.pyplot as plt
+from sklearn.metrics import r2_score
+from sklearn.metrics import root_mean_squared_error, mean_absolute_percentage_error, mean_absolute_error
+
+torch.use_deterministic_algorithms(True, warn_only=True)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
 
 from accelerate import Accelerator
 
@@ -34,15 +45,31 @@ model = EquiformerV2_OC20(**model_kwargs)
 
 device = accelerator.device
 
-torch.manual_seed(42)
-train_size = int(0.8 * len(dataset))
-test_size = len(dataset) - train_size
-train_dataset, test_dataset = random_split(dataset, [train_size, test_size])
+seed = 1234
+torch.manual_seed(seed)
+
+test_size = int(0.15 * len(dataset))
+val_size = int(0.15 * len(dataset))
+train_size = len(dataset) - val_size - test_size
+
+generator_test = torch.Generator().manual_seed(1234)  # FIX SEED
+trainval_data, test_dataset = random_split(
+    dataset,
+    [train_size + val_size, test_size],
+    generator=generator_test,
+)
+
+generator_trainval = torch.Generator().manual_seed(seed)
+train_dataset, val_dataset = random_split(
+    trainval_data,
+    [train_size, val_size],
+    generator=generator_trainval,
+)
 
 print(len(dataset))
 
 test_loader = DataLoader(
-    test_dataset, batch_size=1, shuffle=False, num_workers=0, pin_memory=True
+    test_dataset, batch_size=1, shuffle=False, num_workers=0, pin_memory=False
 )
 
 model = accelerator.prepare(model)
@@ -95,6 +122,13 @@ y_pred_ = y_pred * 1.249
 
 y_pred_ = np.where(y_pred_ < 0, 0, y_pred_)
 
+MAE = mean_absolute_error(y_true_, y_pred_)
+R2 = r2_score(y_true_, y_pred_)
+RMSE = root_mean_squared_error(y_true_, y_pred_)
+MAPE = mean_absolute_percentage_error(y_true_, y_pred_)
+
+print("MOF test set results:")
+print(f"MAE: {MAE}, R2: {R2}, RMSE: {RMSE}, MAPE: {MAPE}")
 
 n2_limit = 720
 mask_n2 = (y_pred_ <= n2_limit) & (y_true_ <= n2_limit) 

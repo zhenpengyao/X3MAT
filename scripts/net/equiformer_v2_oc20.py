@@ -3,6 +3,7 @@ import time
 import math
 import numpy as np
 import torch
+import os
 import torch.nn as nn
 from pyexpat.model import XML_CQUANT_OPT
 
@@ -24,7 +25,7 @@ except ImportError:
 
 from .gaussian_rbf import GaussianRadialBasisLayer
 from torch.nn import Linear
-from .edge_rot_mat import init_edge_rot_mat
+from .edge_rot_mat import init_edge_rot_euler_angles, eulers_to_wigner
 from .so3 import (
     CoefficientMappingModule,
     SO3_Embedding,
@@ -136,7 +137,7 @@ class EquiformerV2_OC20(BaseModel):
         share_atom_edge_embedding=False,
         use_m_share_rad=False,
         distance_function="gaussian",
-        num_distance_basis=512, 
+        num_distance_basis=600, 
 
         attn_activation='scaled_silu',
         use_s2_act_attn=False, 
@@ -150,7 +151,10 @@ class EquiformerV2_OC20(BaseModel):
         drop_path_rate=0.05, 
         proj_drop=0.0, 
 
-        weight_init='normal'
+        weight_init='normal',
+        
+        env_cutoff=None,
+        
     ):
         super().__init__()
 
@@ -203,6 +207,8 @@ class EquiformerV2_OC20(BaseModel):
         self.alpha_drop = alpha_drop
         self.drop_path_rate = drop_path_rate
         self.proj_drop = proj_drop
+        
+        self.env_cutoff = env_cutoff
 
         self.weight_init = weight_init
         assert self.weight_init in ['normal', 'uniform']
@@ -224,7 +230,7 @@ class EquiformerV2_OC20(BaseModel):
             self.distance_expansion = GaussianSmearing(
                 0.0,
                 self.cutoff,
-                600,
+                self.num_distance_basis,  
                 2.0,
             )
             #self.distance_expansion = GaussianRadialBasisLayer(num_basis=self.num_distance_basis, cutoff=self.max_radius)
@@ -264,6 +270,10 @@ class EquiformerV2_OC20(BaseModel):
                     )
                 )
             self.SO3_grid.append(SO3_m_grid)
+
+        Jd_list = torch.load(os.path.join(os.path.dirname(__file__), "Jd.pt"))
+        for l in range(max(self.lmax_list) + 1):
+            self.register_buffer(f"Jd_{l}", Jd_list[l], persistent=False)
 
         # Edge-degree embedding
         self.edge_degree_embedding = EdgeDegreeEmbedding(
@@ -308,7 +318,8 @@ class EquiformerV2_OC20(BaseModel):
                 self.norm_type,
                 self.alpha_drop, 
                 self.drop_path_rate,
-                self.proj_drop
+                self.proj_drop,
+                env_cutoff=self.env_cutoff,
             )
             self.blocks.append(block)
 
@@ -349,7 +360,8 @@ class EquiformerV2_OC20(BaseModel):
                 self.use_attn_renorm,
                 self.use_gate_act,
                 self.use_sep_s2_act,
-                alpha_drop=0.0
+                alpha_drop=0.0,
+                env_cutoff=self.env_cutoff,
             )
             
         self.apply(self._init_weights)
@@ -380,14 +392,10 @@ class EquiformerV2_OC20(BaseModel):
         ###############################################################
 
         # Compute 3x3 rotation matrix per edge
-        edge_rot_mat = self._init_edge_rot_mat(
+        self._init_edge_rot_mat(
             data, edge_index, edge_distance_vec
         )
-
-        # Initialize the WignerD matrices and other values for spherical harmonic calculations
-        for i in range(self.num_resolutions):
-            self.SO3_rotation[i].set_wigner(edge_rot_mat)
-
+        
         ###############################################################
         # Initialize node embeddings
         ###############################################################
@@ -418,6 +426,7 @@ class EquiformerV2_OC20(BaseModel):
             offset_res = offset_res + int((self.lmax_list[i] + 1) ** 2)
 
         # Edge encoding (distance and atom edge)
+        edge_distance_raw = edge_distance.clone()
         edge_distance = self.distance_expansion(edge_distance)
         if self.share_atom_edge_embedding and self.use_atom_edge_embedding:
             source_element = atomic_numbers[edge_index[0]]  # Source atom atomic number
@@ -445,7 +454,8 @@ class EquiformerV2_OC20(BaseModel):
                 atomic_numbers,
                 edge_distance,
                 edge_index,
-                batch=data.batch    # for GraphDropPath
+                batch=data.batch,    # for GraphDropPath
+                edge_distance_raw=edge_distance_raw 
             )
 
         # Final layer norm
@@ -484,7 +494,39 @@ class EquiformerV2_OC20(BaseModel):
 
     # Initialize the edge rotation matrics
     def _init_edge_rot_mat(self, data, edge_index, edge_distance_vec):
-        return init_edge_rot_mat(edge_distance_vec)
+        # Use UMA's direct Euler angle calculation instead of 3x3 matrix
+        # This avoids numerical errors from Gram-Schmidt orthogonalization
+        
+        # Get Jd buffers with correct dtype
+        Jd_buffers = [
+            getattr(self, f"Jd_{l}").type(edge_distance_vec.dtype)
+            for l in range(max(self.lmax_list) + 1)
+        ]
+        
+        # Calculate Euler angles directly from edge vectors (UMA method)
+        euler_angles = init_edge_rot_euler_angles(edge_distance_vec)
+        
+        # Compute Wigner-D matrices for each resolution
+        # Note: We need to set wigner for each SO3_rotation module
+        for i in range(self.num_resolutions):
+            # Generate Wigner matrix for this resolution's lmax
+            wigner = eulers_to_wigner(
+                euler_angles,
+                0,
+                self.lmax_list[i],
+                Jd_buffers,
+            )
+            wigner_inv = torch.transpose(wigner, 1, 2).contiguous()
+            
+            # Set the wigner matrices directly (bypassing the 3x3 rotation matrix)
+            self.SO3_rotation[i].wigner = wigner.detach()
+            self.SO3_rotation[i].wigner_inv = wigner_inv.detach()
+            self.SO3_rotation[i].device = wigner.device
+            self.SO3_rotation[i].dtype = wigner.dtype
+        
+        # Return a dummy value since the original interface expects a return
+        # But we've already set the wigner matrices directly in SO3_rotation
+        return None
         
 
     @property

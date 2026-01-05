@@ -6,13 +6,14 @@ from pymatgen.core import Structure
 from utils import get_element_onehot, find_neighbor_atoms
 from utils import get_evenly_spaced_points
 
+critical_neighbours_num = 1
 
 def build_pyg_data_one_site(neighbours, atom_types, targets=0, batch=None, name=None):
     """
     Build a single PYG Data object from neighbors, atom types, and targets.
     """
     assert len(neighbours) == len(atom_types)
-    assert len(neighbours) > 2, "Neighbours list must have more than 2 elements."
+    assert len(neighbours) > critical_neighbours_num, "Neighbours list must have more than 2 elements."
 
     if batch is None:
         batch = torch.zeros(len(neighbours), dtype=torch.long)
@@ -107,7 +108,7 @@ def build_data_list_in_frac(structure, step_size, element_list, radius=5.0, retu
     
     site_length = len(points)
         
-    mask = [len(neighbors_elements[i]) > 2 for i in range(len(neighbors_elements))]
+    mask = [len(neighbors_elements[i]) > critical_neighbours_num for i in range(len(neighbors_elements))]
     neighbors_coords = [neighbors_coords[i] for i in range(len(neighbors_coords)) if mask[i]]
     neighbors_elements = [neighbors_elements[i] for i in range(len(neighbors_elements)) if mask[i]]
     points = points[mask]
@@ -124,9 +125,9 @@ def build_data_list_in_frac(structure, step_size, element_list, radius=5.0, retu
         return data_list, center_list, site_length
     else:
         return data_list, center_list
-
+        
 class MOFDataset(Dataset):
-    def __init__(self, neighbor_lists, atom_types, targets, names=None, element_lists=None, centers=None):
+    def __init__(self, neighbor_lists, atom_types, targets, names, cifs, element_lists=None, centers=None, ):
 
         batches = []
         structure_sites_lengths = []
@@ -144,7 +145,7 @@ class MOFDataset(Dataset):
             for j, neighbor in enumerate(neighbors):  # site-wise
 
                 # if atom insite the site is less than 2, skip and just take the value as 0
-                if neighbor.shape[0] < 3:
+                if not neighbor.shape[0] > critical_neighbours_num:
                     # print(f"Site {j} in structure {i} has less than 2 neighbors")
                     del_idx.append(j)
                     continue
@@ -165,7 +166,6 @@ class MOFDataset(Dataset):
                         neighbor_lists[i][j], dtype=torch.float32)], dim=0)
                     atom_types_[i] = torch.cat([atom_types_[i], torch.tensor(
                         atom_types[i][j], dtype=torch.float32)], dim=0)
-                    
             if centers is not None and len(del_idx) > 0:
                 centers[i] = [centers[i][k] for k in range(len(centers[i])) if k not in del_idx]
         
@@ -186,18 +186,18 @@ class MOFDataset(Dataset):
                 )
             )
             assert batch_change_marks[i][-1] < batches[i].shape[0]
-            
-            if centers is not None:
-                assert len(batch_change_marks[i]) == len(centers[i])
-            # if i == 0:
-            #     print("Test message:")
-            #     print("batch_change_marks[0]", batch_change_marks[0])
-            #     print("batches[0]", batches[0][:100])
+            if i == 0:
+                print("batch_change_marks[0]", batch_change_marks[0])
+                print("batches[0]", batches[0][:100])
 
-        target_dim = len(targets[0])
-        targets = torch.tensor(targets, dtype=torch.float32).view(-1, target_dim)
+        targets = torch.tensor(targets, dtype=torch.float32).view(-1, 1)
         self.data = []
         
+        assert len(names) == len(neighbor_lists_)
+        assert len(cifs) == len(neighbor_lists_)
+        self.names = names
+        self.cifs = cifs
+        self.data = []
         for i, neighbors in enumerate(neighbor_lists_):
             self.data.append(
                 Data(
@@ -207,27 +207,11 @@ class MOFDataset(Dataset):
                     batch=batches[i],
                     batch_=batches[i].clone(),
                     structure_sites_length=structure_sites_lengths[i],
-                    batch_change_mark=batch_change_marks[i]
+                    batch_change_mark=batch_change_marks[i],
+                    name=names[i],
+                    cif=cifs[i]
                 )
             )
-            
-        if names is not None:
-            assert len(names) == len(self.data)
-            self.names = names
-            self.data = []
-            for i, neighbors in enumerate(neighbor_lists_):
-                self.data.append(
-                    Data(
-                        x=atom_types_[i],
-                        pos=neighbors,
-                        y=targets[i],
-                        batch=batches[i],
-                        batch_=batches[i].clone(),
-                        structure_sites_length=structure_sites_lengths[i],
-                        batch_change_mark=batch_change_marks[i],
-                        name=names[i]
-                    )
-                )
                 
         if element_lists is not None:
             self.element_lists = element_lists
@@ -271,19 +255,10 @@ class MOFDataset(Dataset):
 
     def get_item_by_name(self, name):
         assert self.names is not None
-        # return self.data[self.names.index(name)] # wrong: no index in np.array
-        id = np.where(np.array(self.names) == name)[0]
-        if len(id) == 0:
-            raise ValueError(f"Name {name} not found in dataset.")
-        return self.data[id[0]]
+        return self.data[self.names.index(name)]
     
     def get_centers(self, index):
         return self.centers[index]
-    
-    def get_centers_by_name(self, name):
-        assert self.names is not None
-        return self.centers[self.names.index(name)]
-
 
 
 class TDAtomGraphDataset(Dataset):
@@ -308,4 +283,3 @@ class TDAtomGraphDataset(Dataset):
     
     def __getitem__(self, index):
         return self.data[index]
-        
