@@ -14,13 +14,13 @@ from sklearn import metrics
 from torch.autograd import Variable
 from torch.optim.lr_scheduler import MultiStepLR
 
-from cgcnn.data import CIFData, CIFDataMIX
+from cgcnn.data import CIFData
 from cgcnn.data import collate_pool, get_train_val_test_loader
 from cgcnn.model import CrystalGraphConvNet
 
 from torch.utils.data import random_split
 from torch.utils.data import DataLoader
-from sklearn.metrics import r2_score
+from torchmetrics.functional import r2_score
 
 parser = argparse.ArgumentParser(description='Crystal Graph Convolutional Neural Networks')
 parser.add_argument('data_options', metavar='OPTIONS', nargs='+',
@@ -33,11 +33,11 @@ parser.add_argument('--disable-cuda', action='store_true',
                     help='Disable CUDA')
 parser.add_argument('-j', '--workers', default=0, type=int, metavar='N',
                     help='number of data loading workers (default: 0)')
-parser.add_argument('--epochs', default=300, type=int, metavar='N',
+parser.add_argument('--epochs', default=1000, type=int, metavar='N',
                     help='number of total epochs to run (default: 30)')
 parser.add_argument('--start-epoch', default=0, type=int, metavar='N',
                     help='manual epoch number (useful on restarts)')
-parser.add_argument('-b', '--batch-size', default=256, type=int,
+parser.add_argument('-b', '--batch-size', default=32, type=int,
                     metavar='N', help='mini-batch size (default: 256)')
 parser.add_argument('--lr', '--learning-rate', default=0.01, type=float,
                     metavar='LR', help='initial learning rate (default: '
@@ -53,24 +53,6 @@ parser.add_argument('--print-freq', '-p', default=10, type=int,
                     metavar='N', help='print frequency (default: 10)')
 parser.add_argument('--resume', default='', type=str, metavar='PATH',
                     help='path to latest checkpoint (default: none)')
-train_group = parser.add_mutually_exclusive_group()
-train_group.add_argument('--train-ratio', default=None, type=float, metavar='N',
-                    help='number of training data to be loaded (default none)')
-train_group.add_argument('--train-size', default=None, type=int, metavar='N',
-                         help='number of training data to be loaded (default none)')
-valid_group = parser.add_mutually_exclusive_group()
-valid_group.add_argument('--val-ratio', default=0.1, type=float, metavar='N',
-                    help='percentage of validation data to be loaded (default '
-                         '0.1)')
-valid_group.add_argument('--val-size', default=None, type=int, metavar='N',
-                         help='number of validation data to be loaded (default '
-                              '1000)')
-test_group = parser.add_mutually_exclusive_group()
-test_group.add_argument('--test-ratio', default=0.1, type=float, metavar='N',
-                    help='percentage of test data to be loaded (default 0.1)')
-test_group.add_argument('--test-size', default=None, type=int, metavar='N',
-                        help='number of test data to be loaded (default 1000)')
-
 parser.add_argument('--optim', default='SGD', type=str, metavar='SGD',
                     help='choose an optimizer, SGD or Adam, (default: SGD)')
 parser.add_argument('--atom-fea-len', default=64, type=int, metavar='N',
@@ -91,23 +73,107 @@ if args.task == 'regression':
 else:
     best_mae_error = 0.
 
-torch.random.manual_seed(42)
+# Seed for reproducibility (matching x3mat_pl.py)
+SEED = 42
+import random
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed(SEED)
+    torch.cuda.manual_seed_all(SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+print(f'Using seed: {SEED}')
+
+# Split ratios matching x3mat_pl.py
+TRAIN_RATIO = 0.7
+VAL_RATIO = 0.15
+TEST_RATIO = 0.15
+
+# Early stopping configuration
+EARLY_STOPPING_PATIENCE = 20
+
+def ensure_gas_mol_mass(dataset):
+    """Ensure dataset has gas_mol_mass attribute. If not found, inject default values.
+    
+    Users cloning this repo should set gas_mol_mass in their own dataset class.
+    """
+    # CGCNN CIFData stores properties in id_prop_data list
+    # Not easily attributable to the dataset class itself without modification
+    # But we can patch it.
+    if hasattr(dataset, "gas_mol_mass") and dataset.gas_mol_mass is not None:
+        return dataset
+        
+    print("WARNING: 'gas_mol_mass' not found in dataset. Injecting default values.")
+    print("NOTE: Set gas_mol_mass in your dataset class for custom gas compositions.")
+    
+    try:
+        sample = dataset[0]
+        # dataset[0] returns ((atom_fea, ...), target, cif_id, density)
+        target = sample[1]
+        
+        dim = 1
+        if isinstance(target, torch.Tensor):
+            dim = target.numel()
+        elif hasattr(target, "__len__"):
+            dim = len(target)
+
+        if dim == 1:
+             dataset.gas_mol_mass = [28.0134] # N2
+        elif dim == 2:
+             dataset.gas_mol_mass = [44.0095, 28.0134] # CO2, N2
+        else:
+             print(f"WARNING: Unknown target dimension {dim}. Defaulting to N2 for all.")
+             dataset.gas_mol_mass = [28.0134] * dim
+
+    except Exception as e:
+        print(f"WARNING: Failed to infer target dimension: {e}. Defaulting to N2.")
+        dataset.gas_mol_mass = [28.0134]
+    
+    return dataset
 
 def main():
     global args, best_mae_error
 
     # load data
-    dataset = CIFData(*args.data_options, random_seed=42)
+    dataset = CIFData(*args.data_options, random_seed=SEED)
+    dataset = ensure_gas_mol_mass(dataset)
     collate_fn = collate_pool
-    train_set_size = int(len(dataset) * 0.8) 
-    valid_set_size = len(dataset) - train_set_size 
-    train_set, test_set = random_split(dataset, [train_set_size, valid_set_size])
+    
+    # Two-step splitting matching x3mat_pl.py (70/15/15)
+    total_size = len(dataset)
+    
+    # Step 1: Split test set with fixed seed=1234
+    test_len = int(total_size * TEST_RATIO)
+    trainval_len = total_size - test_len
+    generator_test = torch.Generator().manual_seed(1234)
+    trainval_data, test_set = random_split(
+        dataset, [trainval_len, test_len], generator=generator_test
+    )
+    
+    # Step 2: Split train/val with seed=1234
+    train_len = int(trainval_len * TRAIN_RATIO / (TRAIN_RATIO + VAL_RATIO))
+    val_len = trainval_len - train_len
+    generator_trainval = torch.Generator().manual_seed(SEED)
+    train_set, val_set = random_split(
+        trainval_data, [train_len, val_len], generator=generator_trainval
+    )
     
     train_loader = DataLoader(train_set, batch_size=args.batch_size,
+                                shuffle=True,
                                 num_workers=0,
+                                # collate_fn=collate_fn, pin_memory=False, drop_last=True) # ZEOLITE
                                 collate_fn=collate_fn, pin_memory=False)
     
-    val_loader = DataLoader(test_set, batch_size=args.batch_size,
+    val_loader = DataLoader(val_set, batch_size=args.batch_size,
+                    shuffle=False,
+                    num_workers=0,
+                    collate_fn=collate_fn, pin_memory=False)
+    
+    test_loader = DataLoader(test_set, batch_size=args.batch_size,
+                    shuffle=False,
                     num_workers=0,
                     collate_fn=collate_fn, pin_memory=False)
     
@@ -123,11 +189,11 @@ def main():
         else:
             sample_data_list = [dataset[i] for i in
                                 sample(range(len(dataset)), 500)]
-        _, sample_target, _ = collate_pool(sample_data_list)
+        _, sample_target, _, _ = collate_pool(sample_data_list)
         normalizer = Normalizer(sample_target)
 
     # build model
-    structures, _, _ = dataset[0]
+    structures, _, _, _ = dataset[0]
     orig_atom_fea_len = structures[0].shape[-1]
     nbr_fea_len = structures[1].shape[-1]
     model = CrystalGraphConvNet(orig_atom_fea_len, nbr_fea_len,
@@ -135,7 +201,7 @@ def main():
                                 n_conv=args.n_conv,
                                 h_fea_len=args.h_fea_len,
                                 n_h=args.n_h,
-                                num_targets=1,
+                                num_targets=2, # EDIT HERE
                                 classification=True if args.task ==
                                                        'classification' else False)
     if args.cuda:
@@ -174,12 +240,16 @@ def main():
     scheduler = MultiStepLR(optimizer, milestones=args.lr_milestones,
                             gamma=0.1)
 
+    # Early stopping variables
+    early_stopping_counter = 0
+    best_model_state = None
+
     for epoch in range(args.start_epoch, args.epochs):
         # train for one epoch
         train(train_loader, model, criterion, optimizer, epoch, normalizer)
 
         # evaluate on validation set
-        mae_error = validate(val_loader, model, criterion, normalizer)
+        mae_error = validate(val_loader, model, criterion, normalizer, gas_mol_mass=dataset.gas_mol_mass)
 
         if mae_error != mae_error:
             print('Exit due to NaN')
@@ -187,13 +257,24 @@ def main():
 
         scheduler.step()
 
-        # remember the best mae_eror and save checkpoint
+        # remember the best mae_error and save checkpoint with early stopping
         if args.task == 'regression':
             is_best = mae_error < best_mae_error
-            best_mae_error = min(mae_error, best_mae_error)
+            if is_best:
+                best_mae_error = mae_error
+                early_stopping_counter = 0
+                best_model_state = model.state_dict().copy()
+            else:
+                early_stopping_counter += 1
         else:
             is_best = mae_error > best_mae_error
-            best_mae_error = max(mae_error, best_mae_error)
+            if is_best:
+                best_mae_error = mae_error
+                early_stopping_counter = 0
+                best_model_state = model.state_dict().copy()
+            else:
+                early_stopping_counter += 1
+        
         save_checkpoint({
             'epoch': epoch + 1,
             'state_dict': model.state_dict(),
@@ -202,13 +283,23 @@ def main():
             'normalizer': normalizer.state_dict(),
             'args': vars(args)
         }, is_best)
+        
+        print(f'Epoch {epoch}: MAE={mae_error:.4f}, Best={best_mae_error:.4f}, Patience={early_stopping_counter}/{EARLY_STOPPING_PATIENCE}')
+        
+        # Early stopping check
+        if early_stopping_counter >= EARLY_STOPPING_PATIENCE:
+            print(f'\nEarly stopping triggered after {epoch + 1} epochs (no improvement for {EARLY_STOPPING_PATIENCE} epochs)')
+            if best_model_state is not None:
+                model.load_state_dict(best_model_state)
+            break
 
     print('Best MAE Error: {:.3f}'.format(best_mae_error))
-    # test best model
-    # print('---------Evaluate Model on Test Set---------------')
-    # best_checkpoint = torch.load('model_best.pth.tar')
-    # model.load_state_dict(best_checkpoint['state_dict'])
-    # validate(test_loader, model, criterion, normalizer, test=True)
+    
+    # Load best model and evaluate on test set
+    if best_model_state is not None:
+        model.load_state_dict(best_model_state)
+    print('---------Evaluate Model on Test Set---------------')
+    validate(test_loader, model, criterion, normalizer, test=True, gas_mol_mass=dataset.gas_mol_mass)
 
 
 def train(train_loader, model, criterion, optimizer, epoch, normalizer):
@@ -229,7 +320,7 @@ def train(train_loader, model, criterion, optimizer, epoch, normalizer):
     model.train()
 
     end = time.time()
-    for i, (input, target, _) in enumerate(train_loader):
+    for i, (input, target, _, _) in enumerate(train_loader):
         # measure data loading time
         data_time.update(time.time() - end)
 
@@ -314,7 +405,7 @@ def train(train_loader, model, criterion, optimizer, epoch, normalizer):
                 )
 
 
-def validate(val_loader, model, criterion, normalizer, test=False):
+def validate(val_loader, model, criterion, normalizer, test=False, gas_mol_mass=None):
     batch_time = AverageMeter()
     losses = AverageMeter()
     if args.task == 'regression':
@@ -329,12 +420,13 @@ def validate(val_loader, model, criterion, normalizer, test=False):
         test_targets = []
         test_preds = []
         test_cif_ids = []
+        test_densities = []
 
     # switch to evaluate mode
     model.eval()
 
     end = time.time()
-    for i, (input, target, batch_cif_ids) in enumerate(val_loader):
+    for i, (input, target, batch_cif_ids, batch_densities) in enumerate(val_loader):
         if args.cuda:
             with torch.no_grad():
                 input_var = (Variable(input[0].cuda(non_blocking=True)),
@@ -370,9 +462,10 @@ def validate(val_loader, model, criterion, normalizer, test=False):
             if test:
                 test_pred = normalizer.denorm(output.data.cpu())
                 test_target = target
-                test_preds += test_pred.view(-1).tolist()
-                test_targets += test_target.view(-1).tolist()
+                test_preds.append(test_pred)
+                test_targets.append(test_target)
                 test_cif_ids += batch_cif_ids
+                test_densities += batch_densities
         else:
             accuracy, precision, recall, fscore, auc_score = \
                 class_eval(output.data.cpu(), target)
@@ -418,11 +511,88 @@ def validate(val_loader, model, criterion, normalizer, test=False):
     if test:
         star_label = '**'
         import csv
+        
+        if args.task == 'regression':
+             test_preds = torch.cat(test_preds, dim=0)
+             test_targets = torch.cat(test_targets, dim=0)
+             
+             # Metric Calculation (Strict & Vectorized)
+             CMP_PER_MOL = 22414.0
+             preds_t = test_preds
+             targets_t = test_targets
+             densities_t = torch.tensor(test_densities).view(-1, 1)
+
+             # # ====== Only applied in MOF N2 dataset ======
+             # CM3PERCM3_TO_GL = 1.24915
+             # preds_t = preds_t * CM3PERCM3_TO_GL
+             # targets_t = targets_t * CM3PERCM3_TO_GL
+             # # ====== End of MOF N2 adjustment ======
+
+             if preds_t.shape[0] != densities_t.shape[0]:
+                  raise RuntimeError(f"Shape mismatch: Preds {preds_t.shape} vs Densities {densities_t.shape}")
+
+             # Expand densities for multi-output
+             if densities_t.shape[1] == 1 and preds_t.shape[1] > 1:
+                  densities_t = densities_t.expand(preds_t.shape[0], preds_t.shape[1])
+
+             # g/L metrics
+             diff = preds_t - targets_t
+             flat_diff = diff.view(-1)
+             test_mae_gl = torch.mean(torch.abs(flat_diff)).item()
+             test_rmse_gl = torch.sqrt(torch.mean(flat_diff ** 2)).item()
+             test_r2_gl = r2_score(preds_t.view(-1), targets_t.view(-1)).item()
+             test_denom = torch.clamp(targets_t.view(-1).abs(), min=1e-8)
+             test_mape_gl = (torch.mean(torch.abs(flat_diff) / test_denom) * 100.0).item()
+
+             # cm³/g metrics
+             if gas_mol_mass is None:
+                  gas_mol_mass = [28.0134]
+             gas_mass_t = torch.tensor(gas_mol_mass).to(preds_t.device).view(1, -1)
+
+             if preds_t.shape[1] != gas_mass_t.shape[1]:
+                  if gas_mass_t.numel() == 1:
+                       gas_mass_t = gas_mass_t.expand(1, preds_t.shape[1])
+                  else:
+                       raise RuntimeError(f"Gas mass dim {gas_mass_t.shape} mismatch with outputs {preds_t.shape}")
+
+             factor = CMP_PER_MOL / gas_mass_t / (densities_t * 1000.0)
+             preds_cm3g = preds_t * factor
+             targets_cm3g = targets_t * factor
+             cm3_diff = preds_cm3g - targets_cm3g
+             cm3_flat_diff = cm3_diff.view(-1)
+             cm3_mae = torch.mean(torch.abs(cm3_flat_diff)).item()
+             cm3_rmse = torch.sqrt(torch.mean(cm3_flat_diff ** 2)).item()
+             cm3_r2 = r2_score(preds_cm3g.view(-1), targets_cm3g.view(-1)).item()
+             cm3_denom = torch.clamp(targets_cm3g.view(-1).abs(), min=1e-8)
+             cm3_mape = (torch.mean(torch.abs(cm3_flat_diff) / cm3_denom) * 100.0).item()
+
+             print(
+                 f"Test (g/L) MAE: {test_mae_gl:.6f}, "
+                 f"RMSE: {test_rmse_gl:.6f}, "
+                 f"R2: {test_r2_gl:.6f}, "
+                 f"MAPE: {test_mape_gl:.6f}%"
+             )
+             print(
+                 f"Test (cm3/g) MAE: {cm3_mae:.6f}, "
+                 f"RMSE: {cm3_rmse:.6f}, "
+                 f"R2: {cm3_r2:.6f}, "
+                 f"MAPE: {cm3_mape:.6f}%"
+             )
+
         with open('test_results.csv', 'w') as f:
             writer = csv.writer(f)
-            for cif_id, target, pred in zip(test_cif_ids, test_targets,
-                                            test_preds):
-                writer.writerow((cif_id, target, pred))
+            # Flatten only for CSV dumping compatible with previous behavior (though arguably broken for M>1)
+            # We preserve behavior: first target matches first ID.
+            if args.task == 'regression':
+                 flat_preds = test_preds.view(-1).tolist()
+                 flat_targets = test_targets.view(-1).tolist()
+                 # Note: This truncation issue with zip(cif, flat) remains but is out of scope for strict metric calc.
+                 for cif_id, target, pred in zip(test_cif_ids, flat_targets, flat_preds):
+                    writer.writerow((cif_id, target, pred))
+            else:
+                 for cif_id, target, pred in zip(test_cif_ids, test_targets, test_preds):
+                    writer.writerow((cif_id, target, pred))
+
     else:
         star_label = '*'
     if args.task == 'regression':

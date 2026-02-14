@@ -30,12 +30,19 @@ from accelerate import Accelerator
 accelerator = Accelerator()
 
 dataset = joblib.load("datasets/dataset_qmof_onehot_r8s4.all.shrink.pkl")
+
+# Prepare structures from CIF for faster warmup (if method exists)
+WARMUP_EPOCHS = 100 # 0 for test
+if WARMUP_EPOCHS > 0 and hasattr(dataset, 'prepare_structures'):
+    dataset.prepare_structures()
+
 element_list = dataset.element_lists
 print("Number of elements:", len(element_list))
+
 inp_features_len = len(element_list)
 
-WARMUP_EPOCHS = 100
-DEFAULT_RATTLE_GAP = 7.0
+
+DEFAULT_RATTLE_GAP = 4.0
 
 RATTLE_RADIUS = float(getattr(dataset, "radius", 8.0))
 _gap_attr = getattr(dataset, "gap", None) or getattr(dataset, "step_size", None)
@@ -45,6 +52,61 @@ RATTLE_GAP = float(_gap_attr) if _gap_attr is not None else DEFAULT_RATTLE_GAP
 def _structure_from_cif(cif_text: str) -> Structure:
     structure = Structure.from_str(cif_text, fmt="cif")
     return shrink_structure(structure)
+
+def _build_rattle_data_from_structure(structure: Structure, target, name=None, cif_text=None):
+    """Build rattle data directly from a pre-shrunk Structure (faster warmup)."""
+    points = get_rattle_points(structure, DEFAULT_RATTLE_GAP, amplitude=RATTLE_RADIUS)
+    neighbors_coords, neighbors_elements = find_neighbor_atoms(
+        structure, points, RATTLE_RADIUS
+    )
+
+    total_points = len(points)
+    x_list = []
+    pos_list = []
+    batch_list = []
+    batch_idx = 0
+
+    for coords, elements in zip(neighbors_coords, neighbors_elements):
+        if len(elements) < 2:
+            continue
+        positions = np.asarray(coords, dtype=np.float32)
+        if positions.ndim != 2 or positions.shape[1] != 3:
+            continue
+        for el in elements:
+            if el not in element_list:
+                raise ValueError(f"Element {el} not in element list.")
+            x_list.append(get_element_onehot(el, element_list))
+        pos_list.append(positions)
+        batch_list.extend([batch_idx] * len(elements))
+        batch_idx += 1
+
+    if not x_list:
+        raise ValueError("No valid sites generated from structure.")
+
+    x_tensor = torch.tensor(np.array(x_list, dtype=np.float32), dtype=torch.float32)
+    pos_tensor = torch.tensor(np.concatenate(pos_list, axis=0), dtype=torch.float32)
+    batch_tensor = torch.tensor(batch_list, dtype=torch.long)
+    change_marks = torch.nonzero(
+        batch_tensor[1:] != batch_tensor[:-1], as_tuple=False
+    ).view(-1) + 1
+    batch_change_mark = torch.cat(
+        [torch.tensor([0], dtype=torch.long), change_marks]
+    )
+
+    data = Data(
+        x=x_tensor,
+        pos=pos_tensor,
+        y=target,
+        batch=batch_tensor,
+        batch_=batch_tensor.clone(),
+        structure_sites_length=int(total_points),
+        batch_change_mark=batch_change_mark,
+    )
+    if name is not None:
+        data.name = name
+    if cif_text is not None:
+        data.cif = cif_text
+    return data
 
 def _build_rattle_data(cif_text, target, name=None):
     structure = _structure_from_cif(cif_text)
@@ -100,17 +162,39 @@ def _build_rattle_data(cif_text, target, name=None):
     data.cif = cif_text
     return data
 
-def _maybe_rattle_batch(data):
-    return _build_rattle_data(data.cif[0], data.y, name=getattr(data, "name", None))
+def _maybe_rattle_batch(data, dataset=None):
+    # Prefer pre-parsed structure for faster warmup (lookup by name)
+    name = getattr(data, "name", None)
+    if name is not None:
+        # Handle DataLoader collate wrapping name in list
+        if isinstance(name, (list, tuple)):
+            name = name[0]
+    
+    structure = None
+    if dataset is not None and name is not None and hasattr(dataset, "get_structure_by_name"):
+        structure = dataset.get_structure_by_name(name)
+
+    # for test
+    # assert structure is not None
+    if structure is not None:
+        return _build_rattle_data_from_structure(
+            structure,
+            data.y,
+            name=name,
+            cif_text=data.cif[0] if hasattr(data, "cif") else None
+        )
+    # Fallback to CIF parsing
+    return _build_rattle_data(data.cif[0], data.y, name=name)
 
         
 
 lr = 5e-04
-root_dir = "checkpoints/equifromerv2_qmof_r8s4_all/true-vortex-3"
+root_dir = "checkpoints/equifromerv2_qmof_r8s4_all/fearless-cherry-25"
 
 model_kwargs = json.loads(open(os.path.join(root_dir, "config.json")).read())
 
-seed = 1234
+
+seed = 123
 torch.manual_seed(1234)
 
 model = EquiformerV2_OC20(**model_kwargs)
@@ -182,11 +266,12 @@ criterion = nn.MSELoss()
 
 model, optim, train_loader = accelerator.prepare(model, optim, train_loader)
 
-
 # # RESUME TRAINING FROM CHECKPOINT
-# accelerator.load_state(root_dir, strict=False)
-# optim = torch.optim.Adam(model.parameters(), lr=2e-4)
-# optim.zero_grad()
+accelerator.load_state(root_dir, strict=False)
+optim = torch.optim.Adam(model.parameters(), lr=2e-4)
+optim.zero_grad()
+
+# exit(0)
 
 project_name = "equifromerv2_qmof_r8s4_all"
 

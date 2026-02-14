@@ -8,6 +8,8 @@ import numpy as np
 from ase import Atoms
 import torch
 from pymatgen.optimization.neighbors import find_points_in_spheres
+from pymatgen.core.lattice import Lattice
+import networkx as nx
 
 def get_evenly_spaced_points(structure: Structure, gap: float) -> list:
     
@@ -345,3 +347,465 @@ def shrink_structure(structure):
 
     new_structure.remove_sites(sorted(h_to_remove, reverse=True))
     return new_structure
+
+
+def make_graphs_from_sites(
+    local_pos,
+    atom_typs,
+    radius,
+    center=None,
+    mode='h_exclude',
+    bond_cutoff=2.4):
+
+    bond_cutoff = bond_cutoff
+    
+    local_pos = np.array(local_pos)
+    
+    if center is not None:
+        center = np.array(center)
+        local_pos = local_pos - (center + radius)
+    else:
+        min_loc = np.min(local_pos, axis=0)
+        local_pos = local_pos - min_loc
+    
+    inbox_silicon_loc = []
+    for i, atom_typ in enumerate(atom_typs):
+        if mode == 'silicon':
+            if atom_typ == "Si":
+                inbox_silicon_loc.append(local_pos[i])
+        elif mode == 'h_exclude':
+            if atom_typ != "H":
+                inbox_silicon_loc.append(local_pos[i])
+        
+    if len(inbox_silicon_loc) == 0:
+        return None
+    inbox_silicon_loc = np.array(inbox_silicon_loc, dtype=float)
+    
+    pesudo_latt_len = radius * 2
+    pesudo_latt = np.array([pesudo_latt_len, 0, 0, 0, pesudo_latt_len, 0, 0, 0, pesudo_latt_len]).reshape(3, 3)
+    src_id, dst_id, images, bond_dist = find_points_in_spheres(
+        inbox_silicon_loc,
+        inbox_silicon_loc,
+        r=bond_cutoff,
+        pbc=np.array([0, 0, 0], dtype=int),
+        lattice=pesudo_latt,
+        tol=1.0e-6,
+    )
+    # remove self loop
+    delete_id = []
+    for i, si in enumerate(src_id):
+        if si == dst_id[i]:
+            delete_id.append(i)
+    src_id = np.delete(src_id, delete_id)
+    dst_id = np.delete(dst_id, delete_id)
+    
+    u, v = src_id.tolist(), dst_id.tolist()
+    
+    # Get unique nodes and re-index
+    unique_nodes = sorted(set(u + v))
+    node_mapping = {old_id: new_id for new_id, old_id in enumerate(unique_nodes)}
+    u_reindexed = [node_mapping[node] for node in u]
+    v_reindexed = [node_mapping[node] for node in v]
+
+    # Build networkx graph
+    g = nx.Graph()
+    g.add_nodes_from(range(len(unique_nodes)))
+    g.add_edges_from(zip(u_reindexed, v_reindexed))
+
+
+    pesudo_latt = pesudo_latt + np.eye(3) * 1 # TODO
+    pesudo_structure = Structure(lattice=pesudo_latt, 
+                                    species=atom_typs,
+                                    coords=local_pos,
+                                    coords_are_cartesian=True)
+        
+    return g, pesudo_structure
+
+def plot_contribution_plotly(
+    frame, 
+    weights,
+    crystal_parameters, 
+    name=None, 
+    projection='xy', 
+    gridsize=(200,200), 
+    real_space=False,
+    title=None,
+    sigma=1.0,
+    clean=False,  # If True, remove all ticks/labels/titles
+    save_name=None,  
+    show_in_expand=None,  # [nx, ny] to expand the grid in two dimensions
+    section=None,        # value in 0~1, if not None, plot section at this value
+    thickness=0.1,       # thickness for section selection
+    critical_value=None, # New parameter: set values below this to 0
+    average=False,       # New parameter: if True, average weights in each bin
+    colorscale='Blues',  # Colormap for the heatmap
+    color_range=None,  # [min, max] for color scale (optional)
+    vesta=True,  # Use VESTA-style lattice parameters
+    strong_site_value=None,
+):
+    import scipy.ndimage
+    assert projection in ['xy', 'xz', 'yz']
+    if section is not None:
+        assert 0 <= section <= 1, "section must be in [0, 1]"
+    # expanded_cell = cellpar_to_cell(crystal_parameters)
+    expanded_cell = Lattice.from_parameters(*crystal_parameters, vesta=vesta).matrix
+    unit_cell = expanded_cell  # cell_expand_times is [1,1,1]
+    all_positions = np.array(frame)
+    weights = np.array(weights)
+    inv_expanded = np.linalg.inv(expanded_cell)
+    frac_expanded = all_positions @ inv_expanded
+    frac_unit = frac_expanded % 1
+
+    proj_dict = {'xy': (0, 1, 2), 'xz': (0, 2, 1), 'yz': (1, 2, 0)}
+    i, j, k = proj_dict[projection]
+
+    # Section filtering
+    if section is not None:
+        diff = np.abs(frac_unit[:, k] - section)
+        mask = np.minimum(diff, 1 - diff) < (thickness / 2)
+        frac_unit = frac_unit[mask]
+        weights = weights[mask]
+        if frac_unit.shape[0] == 0:
+            print("No points found in the specified section and thickness.")
+            return
+
+    if real_space:
+        real_positions = frac_unit @ unit_cell
+        x = real_positions[:, i]
+        y = real_positions[:, j]
+        corners = np.array([
+            [0, 0, 0],
+            [1 if m == 0 else 0 for m in range(3)],
+            [1 if m == 1 else 0 for m in range(3)],
+            [1 if m == 2 else 0 for m in range(3)],
+            [1, 1, 0],
+            [1, 0, 1],
+            [0, 1, 1],
+            [1, 1, 1]
+        ])
+        projected = corners @ unit_cell
+        x_proj = projected[:, i]
+        y_proj = projected[:, j]
+        x_min, x_max = x_proj.min(), x_proj.max()
+        y_min, y_max = y_proj.min(), y_proj.max()
+        xlabel = f"{['x','y','z'][i]} (Å)"
+        ylabel = f"{['x','y','z'][j]} (Å)"
+    else:
+        x = frac_unit[:, i]
+        y = frac_unit[:, j]
+        x_min, x_max = 0, 1
+        y_min, y_max = 0, 1
+        xlabel = f"{['x','y','z'][i]} (fractional)"
+        ylabel = f"{['x','y','z'][j]} (fractional)"
+
+    # Compute 2D weighted histogram
+    if strong_site_value is not None:
+        # Numerator: count of weights > strong_site_value in each bin
+        mask_strong = weights > strong_site_value
+        strong_counts, xedges, yedges = np.histogram2d(
+            x[mask_strong], y[mask_strong],
+            bins=gridsize,
+            range=[[x_min, x_max], [y_min, y_max]],
+            weights=None
+        )
+        # Denominator: total count in each bin
+        total_counts, _, _ = np.histogram2d(
+            x, y,
+            bins=gridsize,
+            range=[[x_min, x_max], [y_min, y_max]],
+            weights=None
+        )
+        with np.errstate(invalid='ignore', divide='ignore'):
+            counts = np.divide(strong_counts, total_counts)
+            counts[np.isnan(counts)] = 0  # Set bins with no points to 0
+    elif not average:
+        counts, xedges, yedges = np.histogram2d(
+            x, y,
+            bins=gridsize,
+            range=[[x_min, x_max], [y_min, y_max]],
+            weights=weights
+        )
+    else:
+        # Compute sum of weights and count of points per bin, then divide
+        sum_weights, xedges, yedges = np.histogram2d(
+            x, y,
+            bins=gridsize,
+            range=[[x_min, x_max], [y_min, y_max]],
+            weights=weights
+        )
+        counts, _, _ = np.histogram2d(
+            x, y,
+            bins=gridsize,
+            range=[[x_min, x_max], [y_min, y_max]],
+            weights=None
+        )
+        with np.errstate(invalid='ignore', divide='ignore'):
+            counts = np.divide(sum_weights, counts)
+            counts[np.isnan(counts)] = 0  # Set bins with no points to 0
+
+    # Smooth with Gaussian filter
+    counts_smooth = scipy.ndimage.gaussian_filter(counts, sigma=sigma)
+
+    # Apply critical value threshold
+    if critical_value is not None:
+        counts_smooth -= critical_value
+        counts_smooth[counts_smooth < 0] = 0
+
+    # Prepare grid for plotly
+    x_centers = 0.5 * (xedges[:-1] + xedges[1:])
+    y_centers = 0.5 * (yedges[:-1] + yedges[1:])
+
+    # Expand the grid if show_in_expand is set
+    if show_in_expand is not None and len(show_in_expand) == 2:
+        nx, ny = show_in_expand
+        counts_smooth = np.tile(counts_smooth, (nx, ny))
+        x_period = x_max - x_min
+        y_period = y_max - y_min
+        x_centers = np.concatenate([x_centers + i * x_period for i in range(nx)])
+        y_centers = np.concatenate([y_centers + j * y_period for j in range(ny)])
+        x_min, x_max = x_centers[0], x_centers[-1]
+        y_min, y_max = y_centers[0], y_centers[-1]
+
+    contour_kwargs = dict(
+        z=counts_smooth.T,
+        x=x_centers,
+        y=y_centers,
+        colorscale=colorscale,
+        colorbar=dict(title='Contribution') if not clean else None,
+        contours_coloring='heatmap',
+        showscale=not clean,
+    )
+    
+    if color_range is not None:
+        contour_kwargs['zmin'] = color_range[0]
+        contour_kwargs['zmax'] = color_range[1]
+            
+    fig = go.Figure(       
+        data=go.Contour(
+            **contour_kwargs
+        )
+    )
+
+    if not clean:
+        section_str = f" section={section:.2f}" if section is not None else ""
+        fig.update_layout(
+            title=(f"{title or 'Contribution Projection'}"
+                   + (f" ({name})" if name else "")
+                   + f" ({projection.upper()}){section_str}"),
+            xaxis_title=xlabel,
+            yaxis_title=ylabel,
+            xaxis=dict(range=[x_min, x_max], scaleanchor="y", scaleratio=1),
+            yaxis=dict(range=[y_min, y_max]),
+            width=700, height=600,
+        )
+    else:
+        fig.update_layout(
+            xaxis=dict(showticklabels=False, showgrid=False, zeroline=False, visible=False, range=[x_min, x_max]),
+            yaxis=dict(showticklabels=False, showgrid=False, zeroline=False, visible=False, range=[y_min, y_max]),
+            margin=dict(l=0, r=0, t=0, b=0),
+            width=700, height=600,
+            coloraxis_showscale=False,
+        )
+        fig.update_traces(colorbar=None)
+
+    if save_name is not None:
+        fig.write_image(save_name)
+    else:
+        fig.show()
+
+def plot_two_contribution_plotly(
+    frame_1,
+    weight_1,
+    frame_2,
+    weight_2,
+    crystal_parameters,
+    alphas=[0.5, 0.5],
+    name=None,
+    projection='xy',
+    gridsize=(200, 200),
+    real_space=False,
+    title=None,
+    sigma=1.0,
+    clean=False,
+    save_name=None,
+    show_in_expand=None,
+    section=None,
+    thickness=0.1,
+    critical_value=[None, None],  # List of two critical values
+    average=False,
+    color_range_1=None,
+    color_range_2=None,
+    colorscales=['Blues', 'Greens'],
+    vesta=True,  # Use VESTA-style lattice parameters
+):
+
+    import scipy.ndimage
+
+    assert projection in ['xy', 'xz', 'yz']
+    assert len(alphas) == 2, "alphas must be a list of two values"
+    assert isinstance(critical_value, (list, tuple)) and len(critical_value) == 2
+
+    # expanded_cell = cellpar_to_cell(crystal_parameters)
+    expanded_cell = Lattice.from_parameters(*crystal_parameters, vesta=vesta).matrix
+    unit_cell = expanded_cell  # cell_expand_times is [1,1,1]
+    proj_dict = {'xy': (0, 1, 2), 'xz': (0, 2, 1), 'yz': (1, 2, 0)}
+    i, j, k = proj_dict[projection]
+
+    contributions = []
+    x_centers_list = []
+    y_centers_list = []
+    x_min, x_max, y_min, y_max = None, None, None, None
+
+    for fi, (frame, weights) in enumerate([(frame_1, weight_1), (frame_2, weight_2)]):
+        all_positions = np.array(frame)
+        weights = np.array(weights)
+        inv_expanded = np.linalg.inv(expanded_cell)
+        frac_expanded = all_positions @ inv_expanded
+        frac_unit = frac_expanded % 1
+
+        # Section filtering
+        if section is not None:
+            diff = np.abs(frac_unit[:, k] - section)
+            mask = np.minimum(diff, 1 - diff) < (thickness / 2)
+            frac_unit = frac_unit[mask]
+            weights = weights[mask]
+            if frac_unit.shape[0] == 0:
+                contributions.append(None)
+                x_centers_list.append(None)
+                y_centers_list.append(None)
+                continue
+
+        if real_space:
+            real_positions = frac_unit @ unit_cell
+            x = real_positions[:, i]
+            y = real_positions[:, j]
+            corners = np.array([
+                [0, 0, 0],
+                [1 if m == 0 else 0 for m in range(3)],
+                [1 if m == 1 else 0 for m in range(3)],
+                [1 if m == 2 else 0 for m in range(3)],
+                [1, 1, 0],
+                [1, 0, 1],
+                [0, 1, 1],
+                [1, 1, 1]
+            ])
+            projected = corners @ unit_cell
+            x_proj = projected[:, i]
+            y_proj = projected[:, j]
+            x_min_f, x_max_f = x_proj.min(), x_proj.max()
+            y_min_f, y_max_f = y_proj.min(), y_proj.max()
+            xlabel = f"{['x','y','z'][i]} (Å)"
+            ylabel = f"{['x','y','z'][j]} (Å)"
+        else:
+            x = frac_unit[:, i]
+            y = frac_unit[:, j]
+            x_min_f, x_max_f = 0, 1
+            y_min_f, y_max_f = 0, 1
+            xlabel = f"{['x','y','z'][i]} (fractional)"
+            ylabel = f"{['x','y','z'][j]} (fractional)"
+
+        if x_min is None:
+            x_min, x_max = x_min_f, x_max_f
+            y_min, y_max = y_min_f, y_max_f
+
+        # Compute 2D weighted histogram
+        if not average:
+            counts, xedges, yedges = np.histogram2d(
+                x, y,
+                bins=gridsize,
+                range=[[x_min, x_max], [y_min, y_max]],
+                weights=weights
+            )
+        else:
+            sum_weights, xedges, yedges = np.histogram2d(
+                x, y,
+                bins=gridsize,
+                range=[[x_min, x_max], [y_min, y_max]],
+                weights=weights
+            )
+            counts, _, _ = np.histogram2d(
+                x, y,
+                bins=gridsize,
+                range=[[x_min, x_max], [y_min, y_max]],
+                weights=None
+            )
+            with np.errstate(invalid='ignore', divide='ignore'):
+                counts = np.divide(sum_weights, counts)
+                counts[np.isnan(counts)] = 0  # Set bins with no points to 0
+
+        # Smooth with Gaussian filter
+        counts_smooth = scipy.ndimage.gaussian_filter(counts, sigma=sigma)
+
+        # Apply critical value threshold
+        if critical_value[fi] is not None:
+            counts_smooth -= critical_value[fi]
+            counts_smooth[counts_smooth < 0] = 0
+
+        x_centers = 0.5 * (xedges[:-1] + xedges[1:])
+        y_centers = 0.5 * (yedges[:-1] + yedges[1:])
+        contributions.append(counts_smooth)
+        x_centers_list.append(x_centers)
+        y_centers_list.append(y_centers)
+
+    # Expand the grid if show_in_expand is not None
+    if show_in_expand is not None and len(show_in_expand) == 2:
+        nx, ny = show_in_expand
+        for idx in range(2):
+            contributions[idx] = np.tile(contributions[idx], (nx, ny))
+            x_period = x_max - x_min
+            y_period = y_max - y_min
+            x_centers_list[idx] = np.concatenate([x_centers_list[idx] + i * x_period for i in range(nx)])
+            y_centers_list[idx] = np.concatenate([y_centers_list[idx] + j * y_period for j in range(ny)])
+        x_min, x_max = x_centers_list[0][0], x_centers_list[0][-1]
+        y_min, y_max = y_centers_list[0][0], y_centers_list[0][-1]
+
+    # Plot both contributions
+    fig = go.Figure()
+    colormaps = colorscales
+    color_ranges = [color_range_1, color_range_2]
+    for idx in range(2):
+        if contributions[idx] is None:
+            continue
+        contour_kwargs = dict(
+            z=contributions[idx].T,
+            x=x_centers_list[idx],
+            y=y_centers_list[idx],
+            colorscale=colormaps[idx],
+            opacity=alphas[idx],
+            colorbar=dict(title='Contribution') if (not clean and idx == 0) else None,
+            contours_coloring='heatmap',
+            showscale=(not clean and idx == 0),
+            name=f"Frame {idx+1}"
+        )
+        if color_ranges[idx] is not None:
+            contour_kwargs['zmin'] = color_ranges[idx][0]
+            contour_kwargs['zmax'] = color_ranges[idx][1]
+        fig.add_trace(go.Contour(**contour_kwargs))
+
+    if not clean:
+        section_str = f" section={section:.2f}" if section is not None else ""
+        fig.update_layout(
+            title=(f"{title or 'Two Frame Contribution Projection'}"
+                   + (f" ({name})" if name else "")
+                   + f" ({projection.upper()}){section_str}"),
+            xaxis_title=xlabel,
+            yaxis_title=ylabel,
+            xaxis=dict(range=[x_min, x_max], scaleanchor="y", scaleratio=1),
+            yaxis=dict(range=[y_min, y_max]),
+            width=700, height=600,
+        )
+    else:
+        fig.update_layout(
+            xaxis=dict(showticklabels=False, showgrid=False, zeroline=False, visible=False, range=[x_min, x_max]),
+            yaxis=dict(showticklabels=False, showgrid=False, zeroline=False, visible=False, range=[y_min, y_max]),
+            margin=dict(l=0, r=0, t=0, b=0),
+            width=700, height=600,
+            coloraxis_showscale=False,
+        )
+        fig.update_traces(colorbar=None)
+
+    if save_name is not None:
+        fig.write_image(save_name)
+    else:
+        fig.show()
+        

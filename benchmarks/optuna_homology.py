@@ -8,30 +8,21 @@ import matplotlib.pyplot as plt
 import numpy as np
 import matplotlib.pyplot as plt
 from torch.utils.data import random_split
+from process_homology import homoDataset
 from sklearn.ensemble import RandomForestRegressor
+import random
 
+random.seed(42)
+np.random.seed(42)
 torch.manual_seed(42)  
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(42)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-class homoDataset(Dataset):
-    def __init__(self, cif_paths, names, targets, supercell_size=20, normalize=False, log_scale=False):
-        self.cif_paths = cif_paths
-        self.targets = targets
-        self.names = names
-        self.supercell_size = supercell_size
 
-    def __len__(self):
-        return len(self.homos)
-
-    def __getitem__(self, idx):
-        return self.homos[idx], self.targets[idx], str(self.names[idx])
-    
-    def draw_target_distribution(self):
-        plt.hist(self.targets, bins=100)
-        plt.savefig("target_hist.png")
-
-
-class CNNModel(nn.Module):
+class CNNModel(nn.Module): # NOT USED, accuracy is worse than MLP
     def __init__(self, conv1_out_channels, conv2_out_channels, fc1_out_features):
         super(CNNModel, self).__init__()
         self.conv1 = nn.Conv2d(2, conv1_out_channels, kernel_size=3, stride=1, padding=1)
@@ -50,8 +41,7 @@ class CNNModel(nn.Module):
         return x
 
 # random forest
-
-class RFModel:
+class RFModel: # NOT USED, accuracy is worse than MLP
     def __init__(self, n_estimators=100, max_depth=None, random_state=42):
         self.model = RandomForestRegressor(n_estimators=n_estimators, max_depth=max_depth, random_state=random_state)
 
@@ -62,7 +52,6 @@ class RFModel:
         return self.model.predict(X)
 
 class fourLayerMLPModel(nn.Module):
-    # linear -> relu -> dropout -> linear -> relu -> linear -> relu -> linear
     def __init__(self, fc1_out_features, fc2_out_features, fc3_out_features, dropout_rate, target_features=1):
         super(fourLayerMLPModel, self).__init__()
         self.fc1 = nn.Linear(5000, fc1_out_features)
@@ -83,14 +72,39 @@ class fourLayerMLPModel(nn.Module):
 
 import optuna
 
-# dataset = joblib.load("datasets/dataset_homology_zeolite.pkl")
-dataset = joblib.load("data/iza/homology.std.pkl")
+dataset = joblib.load("data/iza/homology.per_vol.pkl")
+# dataset = joblib.load("data/coremof/homology.mix.per_vol.pkl")
 
-# dataset.draw_target_distribution()
+# Split ratios matching x3mat_pl.py
+TRAIN_RATIO = 0.7
+VAL_RATIO = 0.15
+TEST_RATIO = 0.15
 
-train_set_size = int(len(dataset) * 0.8) 
-valid_set_size = len(dataset) - train_set_size 
-train_set, test_set = random_split(dataset, [train_set_size, valid_set_size])
+if len(dataset.targets.shape) == 1:
+    out_size = 1
+else:
+    out_size = dataset.targets.shape[1]
+
+total_size = len(dataset)
+# Two-step splitting to match x3mat_pl.py:
+# Step 1: Split test set with fixed seed=1234 (test set is always the same)
+test_len = int(total_size * TEST_RATIO)
+trainval_len = total_size - test_len
+generator_test = torch.Generator().manual_seed(1234)
+trainval_data, test_set = random_split(
+    dataset,
+    [trainval_len, test_len],
+    generator=generator_test,
+)
+# Step 2: Split train/val with seed=1234 (consistent with x3mat_pl.py)
+train_len = int(trainval_len * TRAIN_RATIO / (TRAIN_RATIO + VAL_RATIO))
+val_len = trainval_len - train_len
+generator_trainval = torch.Generator().manual_seed(1234)
+train_set, val_set = random_split(
+    trainval_data,
+    [train_len, val_len],
+    generator=generator_trainval,
+)
 
 print(len(dataset))
 
@@ -99,37 +113,33 @@ def objective(trial):
     print(len(dataset))
     # create dataloader
     train_dataloader = DataLoader(train_set, batch_size=64, shuffle=True, num_workers=2, pin_memory=True)
-    test_dataloader = DataLoader(test_set, batch_size=64, shuffle=False, num_workers=2, pin_memory=True)
-                               
-    # conv1_out_channels = trial.suggest_categorical('conv1_out_channels', [16, 32, 64, 128])
-    # conv2_out_channels = trial.suggest_categorical('conv2_out_channels', [16, 32, 64, 128])
-    # fc1_out_features = trial.suggest_categorical('fc1_out_features', [32, 64, 128, 256])
-    # lr = trial.suggest_loguniform('lr', 1e-5, 1e-2)
-
-    # model = CNNModel(conv1_out_channels, conv2_out_channels, fc1_out_features).to(device)
+    val_dataloader = DataLoader(val_set, batch_size=64, shuffle=False, num_workers=2, pin_memory=True)
     
     f1_out_features = trial.suggest_categorical('fc1_out_features', [16, 32, 64, 128, 256])
     f2_out_features = trial.suggest_categorical('fc2_out_features', [16, 32, 64, 128, 256])
     f3_out_features = trial.suggest_categorical('fc3_out_features', [16, 32, 64, 128, 256])
-    dropout_rate = trial.suggest_float('dropout_rate', 0.1, 0.4)
+    dropout_rate = trial.suggest_float('dropout_rate', 0.0, 0.4)
     lr = trial.suggest_loguniform('lr', 1e-5, 1e-2)
-    model = fourLayerMLPModel(f1_out_features, f2_out_features, f3_out_features, dropout_rate, 1).to(device)
+    model = fourLayerMLPModel(f1_out_features, f2_out_features, f3_out_features, dropout_rate, out_size).to(device)
     
     
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-    all_test_loss = []
-    all_test_loss_mae = []
+    best_val_mae = float("inf")
 
     for epoch in range(200):
         model.train()
         train_loss = []
-        test_loss = []
-        test_loss_mae = []
-        for batch_idx, (homos, target, name) in enumerate(train_dataloader):
-            homos = homos.to(device).float()
-            target = target.to(device).float()
+        val_loss = []
+        val_loss_mae = []
+        for batch_idx, (homos, target, name, density, valid) in enumerate(train_dataloader):
+            # Skip invalid samples
+            valid_mask = valid.bool()
+            if not valid_mask.any():
+                continue
+            homos = homos[valid_mask].to(device).float()
+            target = target[valid_mask].to(device).float()
             pred = model(homos)
             loss = criterion(pred.squeeze(), target.float())
             optimizer.zero_grad()
@@ -139,22 +149,25 @@ def objective(trial):
 
 
         model.eval()
-        test_loss = []
-        for batch_idx, (homos, target, name) in enumerate(test_dataloader):
-            homos = homos.to(device).float()
-            target = target.to(device).float()
+        for batch_idx, (homos, target, name, density, valid) in enumerate(val_dataloader):
+            # Skip invalid samples
+            valid_mask = valid.bool()
+            if not valid_mask.any():
+                continue
+            homos = homos[valid_mask].to(device).float()
+            target = target[valid_mask].to(device).float()
             pred = model(homos)
             loss = criterion(pred.squeeze(), target.float())
-            test_loss.append(loss.item())
-            test_loss_mae.append(torch.mean(torch.abs(pred.squeeze() - target.float())).item())
+            val_loss.append(loss.item())
+            val_loss_mae.append(torch.mean(torch.abs(pred.squeeze() - target.float())).item())
 
-        print(epoch, sum(train_loss) / len(train_loss), sum(test_loss) / len(test_loss), sum(test_loss_mae) / len(test_loss_mae))
-        all_test_loss.append(sum(test_loss) / len(test_loss))
-        all_test_loss_mae.append(sum(test_loss_mae) / len(test_loss_mae))
+        avg_train = sum(train_loss) / len(train_loss)
+        avg_val = sum(val_loss) / len(val_loss)
+        avg_val_mae = sum(val_loss_mae) / len(val_loss_mae)
+        print(epoch, avg_train, avg_val, avg_val_mae)
+        best_val_mae = min(best_val_mae, avg_val_mae)
 
-    all_test_loss_mae.sort()
-
-    return all_test_loss_mae[0]
+    return best_val_mae
 
 
 study = optuna.create_study()

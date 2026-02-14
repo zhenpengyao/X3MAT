@@ -20,3 +20,8 @@
 /*.tar
 /*.tar.gz
 
+/ref
+/hall
+/test_scripts
+/training_results
+/designed_MOFs

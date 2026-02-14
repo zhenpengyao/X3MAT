@@ -203,6 +203,11 @@ class CustomDataset(Dataset):
         sample_x = torch.tensor(self.X[idx])
         sample_y = torch.tensor(self.y[idx])
 
+        # Ensure target has shape [out_features] not scalar
+        # This prevents shape mismatch in MSELoss: output [batch, 1] vs target [batch]
+        if sample_y.dim() == 0:
+            sample_y = sample_y.unsqueeze(0)
+
         if self.transform_X:
             sample_x = self.transform_X(sample_x)
         if self.transform_y:

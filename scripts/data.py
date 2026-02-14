@@ -4,9 +4,15 @@ from tqdm import tqdm
 import numpy as np
 from pymatgen.core import Structure
 from utils import get_element_onehot, find_neighbor_atoms
-from utils import get_evenly_spaced_points
+from utils import get_evenly_spaced_points, shrink_structure
 
-critical_neighbours_num = 1
+critical_neighbours_num = 2
+
+def _parse_cif_to_structure(cif_text: str) -> Structure:
+    """Parse CIF text to Structure and shrink it. Used by multiprocessing pool."""
+    structure = Structure.from_str(cif_text, fmt="cif")
+    return shrink_structure(structure)
+
 
 def build_pyg_data_one_site(neighbours, atom_types, targets=0, batch=None, name=None):
     """
@@ -57,7 +63,7 @@ def build_data_list(structure, step_size, element_list, radius=5.0, return_site_
     
     site_length = len(points)
     
-    mask = [len(neighbors_elements[i]) > 2 for i in range(len(neighbors_elements))]
+    mask = [len(neighbors_elements[i]) > critical_neighbours_num for i in range(len(neighbors_elements))]
     neighbors_coords = [neighbors_coords[i] for i in range(len(neighbors_coords)) if mask[i]]
     neighbors_elements = [neighbors_elements[i] for i in range(len(neighbors_elements)) if mask[i]]
     points = points[mask]
@@ -127,7 +133,7 @@ def build_data_list_in_frac(structure, step_size, element_list, radius=5.0, retu
         return data_list, center_list
         
 class MOFDataset(Dataset):
-    def __init__(self, neighbor_lists, atom_types, targets, names, cifs, element_lists=None, centers=None, ):
+    def __init__(self, neighbor_lists, atom_types, targets, names, cifs, element_lists=None, centers=None):
 
         batches = []
         structure_sites_lengths = []
@@ -190,28 +196,30 @@ class MOFDataset(Dataset):
                 print("batch_change_marks[0]", batch_change_marks[0])
                 print("batches[0]", batches[0][:100])
 
-        targets = torch.tensor(targets, dtype=torch.float32).view(-1, 1)
+        targets = torch.tensor(targets, dtype=torch.float32)
         self.data = []
         
         assert len(names) == len(neighbor_lists_)
         assert len(cifs) == len(neighbor_lists_)
         self.names = names
         self.cifs = cifs
+        self._structures_cache = None  # Lazy-loaded via prepare_structures()
         self.data = []
         for i, neighbors in enumerate(neighbor_lists_):
-            self.data.append(
-                Data(
-                    x=atom_types_[i],
-                    pos=neighbors,
-                    y=targets[i],
-                    batch=batches[i],
-                    batch_=batches[i].clone(),
-                    structure_sites_length=structure_sites_lengths[i],
-                    batch_change_mark=batch_change_marks[i],
-                    name=names[i],
-                    cif=cifs[i]
-                )
+            data_obj = Data(
+                x=atom_types_[i],
+                pos=neighbors,
+                y=targets[i],
+                batch=batches[i],
+                batch_=batches[i].clone(),
+                structure_sites_length=structure_sites_lengths[i],
+                batch_change_mark=batch_change_marks[i],
+                name=names[i],
+                cif=cifs[i]
             )
+            # NOTE: structure is attached dynamically in __getitem__ to avoid
+            # PyG Data serialization converting Structure to list of PeriodicSite
+            self.data.append(data_obj)
                 
         if element_lists is not None:
             self.element_lists = element_lists
@@ -222,6 +230,8 @@ class MOFDataset(Dataset):
         self.data = [self.data[i] for i in shuffled_indices]
         if self.names is not None:
             self.names = [self.names[i] for i in shuffled_indices]
+        if self._structures_cache is not None:
+            self._structures_cache = [self._structures_cache[i] for i in shuffled_indices]
 
     def check_invaild(self):
         for i, batch in enumerate(tqdm(self.data)):
@@ -250,12 +260,45 @@ class MOFDataset(Dataset):
     def __len__(self):
         return len(self.data)
 
+    def prepare_structures(self):
+        """
+        Parse CIF strings to build Structure objects for each data point.
+        Call this before training if you need structure-based augmentation.
+        """
+        import multiprocessing as mp
+        
+        num_workers = max(1, mp.cpu_count()// 2 - 1) 
+        print(f"Preparing structures from CIF using {num_workers} workers...")
+        
+        # Collect all CIF texts
+        cif_texts = [data_obj.cif for data_obj in self.data]
+        
+        # Use multiprocessing pool
+        with mp.Pool(num_workers) as pool:
+            self._structures_cache = list(tqdm(
+                pool.imap(_parse_cif_to_structure, cif_texts),
+                total=len(cif_texts),
+                desc="Parsing CIFs"
+            ))
+        
+        print(f"Prepared {len(self._structures_cache)} structures.")
+
     def __getitem__(self, index):
         return self.data[index]
 
     def get_item_by_name(self, name):
         assert self.names is not None
         return self.data[self.names.index(name)]
+
+    def get_structure_by_name(self, name):
+        """Get cached Structure by name. Returns None if not found or not prepared."""
+        if self._structures_cache is None or self.names is None:
+            return None
+        try:
+            idx = self.names.index(name)
+            return self._structures_cache[idx]
+        except ValueError:
+            return None
     
     def get_centers(self, index):
         return self.centers[index]

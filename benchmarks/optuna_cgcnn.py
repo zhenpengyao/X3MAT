@@ -1,6 +1,14 @@
+"""
+Usage:
+    python optuna_cgcnn.py ./data/coremof/cgcnn_mof_cc/
+    python optuna_cgcnn.py ./data/coremof/cgcnn_mof_cc/ --resume-log cgcnn_mof_optuna.txt
+"""
+from __future__ import annotations
+
 import argparse
-import os
-import shutil
+import ast
+import random
+import re
 import sys
 import time
 import warnings
@@ -10,449 +18,166 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from sklearn import metrics
-from torch.autograd import Variable
-from torch.optim.lr_scheduler import MultiStepLR
-
-from cgcnn.data import CIFData, CIFDataMIX
-from cgcnn.data import collate_pool, get_train_val_test_loader
-from cgcnn.model import CrystalGraphConvNet
+from torch.utils.data import random_split, DataLoader
 
 import optuna
-from torch.utils.data import random_split
-from torch.utils.data import DataLoader
-from sklearn.metrics import r2_score
+from optuna.trial import TrialState
 
-parser = argparse.ArgumentParser(description='Crystal Graph Convolutional Neural Networks')
-parser.add_argument('data_options', metavar='OPTIONS', nargs='+',
-                    help='dataset options, started with the path to root dir, '
-                         'then other options')
-parser.add_argument('--task', choices=['regression', 'classification'],
-                    default='regression', help='complete a regression or '
-                                                   'classification task (default: regression)')
+from cgcnn.data import CIFData, collate_pool
+from cgcnn.model import CrystalGraphConvNet
+
+# =============================================================================
+# Configuration
+# =============================================================================
+# Fixed settings
+EPOCHS = 200
+BATCH_SIZE = 32 # For a stable training without GRAM leaking
+PRINT_FREQ = 10
+
+# Split ratios matching x3mat_pl.py
+TRAIN_RATIO = 0.7
+VAL_RATIO = 0.15
+TEST_RATIO = 0.15
+
+# Seed for reproducibility (matching x3mat_pl.py)
+SEED = 1234
+
+# Set all random seeds
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed(SEED)
+    torch.cuda.manual_seed_all(SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+# Simple argument parser - only data_options required
+parser = argparse.ArgumentParser(description='CGCNN Hyperparameter Optimization')
+parser.add_argument('data_options', metavar='DATA_ROOT', nargs=1,
+                    help='Path to the dataset root directory')
 parser.add_argument('--disable-cuda', action='store_true',
                     help='Disable CUDA')
-parser.add_argument('-j', '--workers', default=0, type=int, metavar='N',
-                    help='number of data loading workers (default: 0)')
-parser.add_argument('--epochs', default=500, type=int, metavar='N',
-                    help='number of total epochs to run (default: 30)')
-parser.add_argument('--start-epoch', default=0, type=int, metavar='N',
-                    help='manual epoch number (useful on restarts)')
-parser.add_argument('-b', '--batch-size', default=32, type=int,
-                    metavar='N', help='mini-batch size (default: 32)')
-parser.add_argument('--lr-milestones', default=[100], nargs='+', type=int,
-                    metavar='N', help='milestones for scheduler (default: '
-                                      '[100])')
-parser.add_argument('--momentum', default=0.9, type=float, metavar='M',
-                    help='momentum')
-parser.add_argument('--weight-decay', '--wd', default=0, type=float,
-                    metavar='W', help='weight decay (default: 0)')
-parser.add_argument('--print-freq', '-p', default=10, type=int,
-                    metavar='N', help='print frequency (default: 100)')
-parser.add_argument('--resume', default='', type=str, metavar='PATH',
-                    help='path to latest checkpoint (default: none)')
-train_group = parser.add_mutually_exclusive_group()
-train_group.add_argument('--train-ratio', default=0.8, type=float, metavar='N',
-                    help='number of training data to be loaded (default none)')
-train_group.add_argument('--train-size', default=None, type=int, metavar='N',
-                         help='number of training data to be loaded (default none)')
-valid_group = parser.add_mutually_exclusive_group()
-valid_group.add_argument('--val-ratio', default=0.0, type=float, metavar='N',
-                    help='percentage of validation data to be loaded (default '
-                         '0.1)')
-valid_group.add_argument('--val-size', default=None, type=int, metavar='N',
-                         help='number of validation data to be loaded (default '
-                              '1000)')
-test_group = parser.add_mutually_exclusive_group()
-test_group.add_argument('--test-ratio', default=0.1, type=float, metavar='N',
-                    help='percentage of test data to be loaded (default 0.1)')
-test_group.add_argument('--test-size', default=None, type=int, metavar='N',
-                        help='number of test data to be loaded (default 1000)')
-
-parser.add_argument('--optim', default='SGD', type=str, metavar='SGD',
-                    help='choose an optimizer, SGD or Adam, (default: SGD)')
-parser.add_argument('--atom-fea-len', default=64, type=int, metavar='N',
-                    help='number of hidden atom features in conv layers')
-parser.add_argument('--h-fea-len', default=128, type=int, metavar='N',
-                    help='number of hidden features after pooling')
-parser.add_argument('--n-conv', default=3, type=int, metavar='N',
-                    help='number of conv layers')
-parser.add_argument('--n-h', default=1, type=int, metavar='N',
-                    help='number of hidden layers after pooling')
+parser.add_argument('--resume-log', type=str, default=None,
+                    help='Path to log file from previous run to resume from')
+parser.add_argument('--n-trials', type=int, default=100,
+                    help='Total number of trials to run (default: 100)')
 
 args = parser.parse_args(sys.argv[1:])
 
-args.cuda = not args.disable_cuda and torch.cuda.is_available()
+CUDA = not args.disable_cuda and torch.cuda.is_available()
+DEVICE = torch.device('cuda' if CUDA else 'cpu')
 
 
-torch.random.manual_seed(42)
+# =============================================================================
+# Log file parsing for resuming
+# =============================================================================
+# Pattern for completed trials: 
+# [I 2026-01-16 20:53:35,490] Trial 46 finished with value: 36.29252459199479 and parameters: {...}.
+COMPLETED_TRIAL_PATTERN = re.compile(
+    r'\[I [\d\-: ,]+\] Trial (\d+) finished with value: ([\d.e\-+]+) and parameters: (\{.*?\})\.'
+)
 
-def main():
-    global args
+# Pattern for pruned trials:
+# [I 2026-01-16 18:35:00,929] Trial 44 pruned.
+PRUNED_TRIAL_PATTERN = re.compile(
+    r'\[I [\d\-: ,]+\] Trial (\d+) pruned\.'
+)
 
-    def objective(trial):
+# Define parameter distributions (must match those in objective function)
+PARAM_DISTRIBUTIONS = {
+    'atom_fea_len': optuna.distributions.CategoricalDistribution([16, 32, 64, 128, 256]),
+    'h_fea_len': optuna.distributions.CategoricalDistribution([16, 32, 64, 128, 256]),
+    'n_conv': optuna.distributions.IntDistribution(1, 5),
+    'n_h': optuna.distributions.IntDistribution(1, 3),
+    'lr': optuna.distributions.FloatDistribution(1e-5, 1e-2, log=True),
+    'momentum': optuna.distributions.FloatDistribution(0.5, 0.99),
+    'weight_decay': optuna.distributions.FloatDistribution(0, 1e-3),
+}
+
+
+def parse_log_file(log_path: str) -> tuple[list[dict], int]:
+    """
+    Parse completed and pruned trials from a log file.
+    
+    Args:
+        log_path: Path to the log file.
         
-        best_mae_error = 1e10
-        best_r2_score = -1e10
+    Returns:
+        Tuple of (completed_trials list, total_trials_count including pruned)
+    """
+    completed_trials = []
+    pruned_trial_numbers = set()
+    
+    with open(log_path, 'r') as f:
+        content = f.read()
+    
+    # Parse completed trials
+    for match in COMPLETED_TRIAL_PATTERN.finditer(content):
+        trial_number = int(match.group(1))
+        value = float(match.group(2))
+        params_str = match.group(3)
+        params = ast.literal_eval(params_str)
+        completed_trials.append({
+            'number': trial_number,
+            'value': value,
+            'params': params,
+        })
+    
+    # Parse pruned trials (just count them)
+    for match in PRUNED_TRIAL_PATTERN.finditer(content):
+        trial_number = int(match.group(1))
+        pruned_trial_numbers.add(trial_number)
+    
+    # Total = completed + pruned
+    total_trials = len(completed_trials) + len(pruned_trial_numbers)
+    
+    return completed_trials, total_trials
+
+
+def add_historical_trials(study: optuna.Study, completed_trials: list[dict]) -> int:
+    """
+    Add historical trials to an Optuna study.
+    
+    Args:
+        study: The Optuna study to add trials to.
+        completed_trials: List of completed trial info dicts.
         
-        # Suggest hyperparameters using Optuna
-        h_fea_len = trial.suggest_categorical('fc1_out_features', [16, 32, 64, 128, 256])
-        n_conv = trial.suggest_int('n_conv', 1, 5)
-        n_h = trial.suggest_int('n_h', 1, 3)
-        lr = trial.suggest_loguniform('lr', 1e-5, 1e-2)
-
-        # load data
-        # dataset = CIFData(*args.data_options, random_seed=42)
-
-        print("parameters: ", )
-        print("h_fea_len: ", h_fea_len)
-        print("n_conv: ", n_conv)
-        print("n_h: ", n_h)
-        print("lr: ", lr)
-        print()
+    Returns:
+        The number of completed trials added.
+    """
+    for trial_info in completed_trials:
+        trial = optuna.trial.create_trial(
+            params=trial_info['params'],
+            distributions=PARAM_DISTRIBUTIONS,
+            values=[trial_info['value']],
+            state=TrialState.COMPLETE,
+        )
+        study.add_trial(trial)
+    
+    return len(completed_trials)
 
 
-        dataset = CIFData(*args.data_options, random_seed=42)
-        collate_fn = collate_pool
-        
-        train_set_size = int(len(dataset) * 0.8) 
-        valid_set_size = len(dataset) - train_set_size 
-        train_set, test_set = random_split(dataset, [train_set_size, valid_set_size])
-        
-        train_loader = DataLoader(train_set, batch_size=args.batch_size,
-                                  num_workers=0,
-                                  collate_fn=collate_fn, pin_memory=False)
-        
-        val_loader = DataLoader(test_set, batch_size=args.batch_size,
-                        num_workers=0,
-                        collate_fn=collate_fn, pin_memory=False)
-
-        # obtain target value normalizer
-        if args.task == 'classification':
-            normalizer = Normalizer(torch.zeros(2))
-            normalizer.load_state_dict({'mean': 0., 'std': 1.})
-        else:
-            if len(dataset) < 500:
-                warnings.warn('Dataset has less than 500 data points. '
-                              'Lower accuracy is expected. ')
-                sample_data_list = [dataset[i] for i in range(len(dataset))]
-            else:
-                sample_data_list = [dataset[i] for i in
-                                    sample(range(len(dataset)), 500)]
-            _, sample_target, _ = collate_pool(sample_data_list)
-            normalizer = Normalizer(sample_target)
-
-        # build model
-        structures, _, _ = dataset[0]
-        orig_atom_fea_len = structures[0].shape[-1]
-        nbr_fea_len = structures[1].shape[-1]
-        model = CrystalGraphConvNet(orig_atom_fea_len, nbr_fea_len,
-                                    atom_fea_len=args.atom_fea_len,
-                                    n_conv=n_conv,
-                                    h_fea_len=h_fea_len,
-                                    n_h=n_h,
-                                    num_targets=1,
-                                    classification=True if args.task ==
-                                                           'classification' else False)
-        if args.cuda:
-            model.cuda()
-
-        # define loss func and optimizer
-        if args.task == 'classification':
-            criterion = nn.NLLLoss()
-        else:
-            criterion = nn.MSELoss()
-        if args.optim == 'SGD':
-            optimizer = optim.SGD(model.parameters(), lr,
-                                  momentum=args.momentum,
-                                  weight_decay=args.weight_decay)
-        elif args.optim == 'Adam':
-            optimizer = optim.Adam(model.parameters(), lr,
-                                   weight_decay=args.weight_decay)
-        else:
-            raise NameError('Only SGD or Adam is allowed as --optim')
-
-        scheduler = MultiStepLR(optimizer, milestones=args.lr_milestones,
-                                gamma=0.1)
-
-        for epoch in range(args.start_epoch, args.epochs):
-            # train for one epoch
-            train(train_loader, model, criterion, optimizer, epoch, normalizer)
-
-            # evaluate on validation set
-            mae_error, r2_score = validate(val_loader, model, criterion, epoch, normalizer)
-
-            if mae_error != mae_error:
-                print('Exit due to NaN')
-                return float('inf')
-
-            scheduler.step()
-
-            # remember the best mae_error and save checkpoint
-            if args.task == 'regression':
-                is_best = mae_error < best_mae_error
-                best_mae_error = min(mae_error, best_mae_error)
-                best_r2_score = max(r2_score, best_r2_score)
-            else:
-                is_best = mae_error > best_mae_error
-                best_mae_error = max(mae_error, best_mae_error)
-
-        return best_mae_error
-
-    study = optuna.create_study(direction='minimize')
-    study.optimize(objective, n_trials=100)
-
-    print('Best trial:')
-    trial = study.best_trial
-
-    print('  Value: {}'.format(trial.value))
-
-    print('  Params: ')
-    for key, value in trial.params.items():
-        print('    {}: {}'.format(key, value))
-
-
-def train(train_loader, model, criterion, optimizer, epoch, normalizer):
-    batch_time = AverageMeter()
-    data_time = AverageMeter()
-    losses = AverageMeter()
-    if args.task == 'regression':
-        mae_errors = AverageMeter()
-        r2_scores = AverageMeter()
-    else:
-        accuracies = AverageMeter()
-        precisions = AverageMeter()
-        recalls = AverageMeter()
-        fscores = AverageMeter()
-        auc_scores = AverageMeter()
-
-    # switch to train mode
-    model.train()
-
-    end = time.time()
-    for i, (input, target, _) in enumerate(train_loader):
-        # measure data loading time
-        data_time.update(time.time() - end)
-
-        if args.cuda:
-            input_var = (Variable(input[0].cuda(non_blocking=True)),
-                         Variable(input[1].cuda(non_blocking=True)),
-                         input[2].cuda(non_blocking=True),
-                         [crys_idx.cuda(non_blocking=True) for crys_idx in input[3]])
-        else:
-            input_var = (Variable(input[0]),
-                         Variable(input[1]),
-                         input[2],
-                         input[3])
-        # normalize target
-        if args.task == 'regression':
-            target_normed = normalizer.norm(target)
-        else:
-            target_normed = target.view(-1).long()
-        if args.cuda:
-            target_var = Variable(target_normed.cuda(non_blocking=True))
-        else:
-            target_var = Variable(target_normed)
-
-        # compute output
-        output = model(*input_var)
-        loss = criterion(output, target_var)
-
-        # measure accuracy and record loss
-        if args.task == 'regression':
-            # Denormalize model output for error calculations
-            output_denorm = normalizer.denorm(output.data.cpu())
-            mae_error = mae(output_denorm, target)
-            losses.update(loss.data.cpu(), target.size(0))
-            mae_errors.update(mae_error, target.size(0))
-
-            # Compute R^2
-            r2_val = r2_score(output_denorm, target)
-            r2_scores.update(r2_val, target.size(0))
-        else:
-            accuracy, precision, recall, fscore, auc_score = \
-                class_eval(output.data.cpu(), target)
-            losses.update(loss.data.cpu().item(), target.size(0))
-            accuracies.update(accuracy, target.size(0))
-            precisions.update(precision, target.size(0))
-            recalls.update(recall, target.size(0))
-            fscores.update(fscore, target.size(0))
-            auc_scores.update(auc_score, target.size(0))
-
-        # compute gradient and do SGD step
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-
-        # measure elapsed time
-        batch_time.update(time.time() - end)
-        end = time.time()
-
-        if i % args.print_freq == 0:
-            if args.task == 'regression':
-                print(
-                    f'Epoch: [{epoch}][{i}/{len(train_loader)}]\t'
-                    f'Time {batch_time.val:.3f} ({batch_time.avg:.3f})\t'
-                    f'Data {data_time.val:.3f} ({data_time.avg:.3f})\t'
-                    f'Loss {losses.val:.4f} ({losses.avg:.4f})\t'
-                    f'MAE {mae_errors.val:.3f} ({mae_errors.avg:.3f})\t'
-                    f'R^2 {r2_scores.val:.3f} ({r2_scores.avg:.3f})'
-                )
-            else:
-                print('Epoch: [{0}][{1}/{2}]\t'
-                      'Time {batch_time.val:.3f} ({batch_time.avg:.3f})\t'
-                      'Data {data_time.val:.3f} ({data_time.avg:.3f})\t'
-                      'Loss {loss.val:.4f} ({loss.avg:.4f})\t'
-                      'Accu {accu.val:.3f} ({accu.avg:.3f})\t'
-                      'Precision {prec.val:.3f} ({prec.avg:.3f})\t'
-                      'Recall {recall.val:.3f} ({recall.avg:.3f})\t'
-                      'F1 {f1.val:.3f} ({f1.avg:.3f})\t'
-                      'AUC {auc.val:.3f} ({auc.avg:.3f})'.format(
-                    epoch, i, len(train_loader), batch_time=batch_time,
-                    data_time=data_time, loss=losses, accu=accuracies,
-                    prec=precisions, recall=recalls, f1=fscores,
-                    auc=auc_scores)
-                )
-
-
-def validate(val_loader, model, criterion, epoch, normalizer, test=False):
-    batch_time = AverageMeter()
-    losses = AverageMeter()
-    if args.task == 'regression':
-        mae_errors = AverageMeter()
-        r2_scores = AverageMeter()
-    else:
-        accuracies = AverageMeter()
-        precisions = AverageMeter()
-        recalls = AverageMeter()
-        fscores = AverageMeter()
-        auc_scores = AverageMeter()
-    if test:
-        test_targets = []
-        test_preds = []
-        test_cif_ids = []
-
-    # switch to evaluate mode
-    model.eval()
-
-    end = time.time()
-    for i, (input, target, batch_cif_ids) in enumerate(val_loader):
-        if args.cuda:
-            with torch.no_grad():
-                input_var = (Variable(input[0].cuda(non_blocking=True)),
-                             Variable(input[1].cuda(non_blocking=True)),
-                             input[2].cuda(non_blocking=True),
-                             [crys_idx.cuda(non_blocking=True) for crys_idx in input[3]])
-        else:
-            with torch.no_grad():
-                input_var = (Variable(input[0]),
-                             Variable(input[1]),
-                             input[2],
-                             input[3])
-        if args.task == 'regression':
-            target_normed = normalizer.norm(target)
-        else:
-            target_normed = target.view(-1).long()
-        if args.cuda:
-            with torch.no_grad():
-                target_var = Variable(target_normed.cuda(non_blocking=True))
-        else:
-            with torch.no_grad():
-                target_var = Variable(target_normed)
-
-        # compute output
-        output = model(*input_var)
-        loss = criterion(output, target_var)
-
-        # measure accuracy and record loss
-        if args.task == 'regression':
-            # Denormalize model output for error calculations
-            output_denorm = normalizer.denorm(output.data.cpu())
-            mae_error = mae(output_denorm, target)
-            losses.update(loss.data.cpu(), target.size(0))
-            mae_errors.update(mae_error, target.size(0))
-
-            # Compute R^2
-            r2_val = r2_score(output_denorm, target)
-            r2_scores.update(r2_val, target.size(0))
-            
-            if test:
-                test_pred = normalizer.denorm(output.data.cpu())
-                test_target = target
-                test_preds += test_pred.view(-1).tolist()
-                test_targets += test_target.view(-1).tolist()
-                test_cif_ids += batch_cif_ids
-        else:
-            accuracy, precision, recall, fscore, auc_score = \
-                class_eval(output.data.cpu(), target)
-            losses.update(loss.data.cpu().item(), target.size(0))
-            accuracies.update(accuracy, target.size(0))
-            precisions.update(precision, target.size(0))
-            recalls.update(recall, target.size(0))
-            fscores.update(fscore, target.size(0))
-            auc_scores.update(auc_score, target.size(0))
-            if test:
-                test_pred = torch.exp(output.data.cpu())
-                test_target = target
-                assert test_pred.shape[1] == 2
-                test_preds += test_pred[:, 1].tolist()
-                test_targets += test_target.view(-1).tolist()
-                test_cif_ids += batch_cif_ids
-
-        # measure elapsed time
-        batch_time.update(time.time() - end)
-        end = time.time()
-
-        if i % args.print_freq == 0:
-            if args.task == 'regression':
-                print(
-                    f'Test: [{i}/{len(val_loader)}]\t'
-                    f'Time {batch_time.val:.3f} ({batch_time.avg:.3f})\t'
-                    f'Loss {losses.val:.4f} ({losses.avg:.4f})\t'
-                    f'MAE {mae_errors.val:.3f} ({mae_errors.avg:.3f})\t'
-                    f'R^2 {r2_scores.val:.3f} ({r2_scores.avg:.3f})'
-                )
-            else:
-                print('Test: [{0}/{1}]\t'
-                      'Time {batch_time.val:.3f} ({batch_time.avg:.3f})\t'
-                      'Loss {loss.val:.4f} ({loss.avg:.4f})\t'
-                      'Accu {accu.val:.3f} ({accu.avg:.3f})\t'
-                      'Precision {prec.val:.3f} ({prec.avg:.3f})\t'
-                      'Recall {recall.val:.3f} ({recall.avg:.3f})\t'
-                      'F1 {f1.val:.3f} ({f1.avg:.3f})\t'
-                      'AUC {auc.val:.3f} ({auc.avg:.3f})'.format(
-                    i, len(val_loader), batch_time=batch_time, loss=losses,
-                    accu=accuracies, prec=precisions, recall=recalls,
-                    f1=fscores, auc=auc_scores))
-
-    if test:
-        star_label = '**'
-        import csv
-        with open('test_results.csv', 'w') as f:
-            writer = csv.writer(f)
-            for cif_id, target, pred in zip(test_cif_ids, test_targets,
-                                            test_preds):
-                writer.writerow((cif_id, target, pred))
-    else:
-        star_label = '*'
-        
-    if args.task == 'regression':
-        print(' {star} MAE {mae_errors.avg:.3f}'.format(star=star_label,
-                                                        mae_errors=mae_errors))
-        return mae_errors.avg, r2_scores.avg
-    else:
-        print(' {star} AUC {auc.avg:.3f}'.format(star=star_label,
-                                                 auc=auc_scores))
-        return auc_scores.avg
-
-
-class Normalizer(object):
-    """Normalize a Tensor and restore it later. """
+# =============================================================================
+# Normalizer with multi-target support
+# =============================================================================
+class Normalizer:
+    """Normalize tensors and restore them later. Supports multi-target."""
 
     def __init__(self, tensor):
-        """tensor is taken as a sample to calculate the mean and std"""
-        self.mean = torch.mean(tensor)
-        self.std = torch.std(tensor)
+        """
+        tensor: sample tensor to calculate mean and std.
+        For multi-target, computes per-dimension statistics.
+        """
+        if tensor.dim() == 1:
+            self.mean = torch.mean(tensor)
+            self.std = torch.std(tensor)
+        else:
+            # Multi-target: compute per-dimension (column-wise) statistics
+            self.mean = torch.mean(tensor, dim=0)
+            self.std = torch.std(tensor, dim=0)
+        # Avoid division by zero
+        self.std = torch.where(self.std > 0, self.std, torch.ones_like(self.std))
 
     def norm(self, tensor):
         return (tensor - self.mean) / self.std
@@ -461,46 +186,23 @@ class Normalizer(object):
         return normed_tensor * self.std + self.mean
 
     def state_dict(self):
-        return {'mean': self.mean,
-                'std': self.std}
+        return {'mean': self.mean, 'std': self.std}
 
     def load_state_dict(self, state_dict):
         self.mean = state_dict['mean']
         self.std = state_dict['std']
 
 
+# =============================================================================
+# Metrics
+# =============================================================================
 def mae(prediction, target):
-    """
-    Computes the mean absolute error between prediction and target
-
-    Parameters
-    ----------
-
-    prediction: torch.Tensor (N, 1)
-    target: torch.Tensor (N, 1)
-    """
+    """Computes mean absolute error between prediction and target."""
     return torch.mean(torch.abs(target - prediction))
 
 
-def class_eval(prediction, target):
-    prediction = np.exp(prediction.numpy())
-    target = target.numpy()
-    pred_label = np.argmax(prediction, axis=1)
-    target_label = np.squeeze(target)
-    if not target_label.shape:
-        target_label = np.asarray([target_label])
-    if prediction.shape[1] == 2:
-        precision, recall, fscore, _ = metrics.precision_recall_fscore_support(
-            target_label, pred_label, average='binary')
-        auc_score = metrics.roc_auc_score(target_label, prediction[:, 1])
-        accuracy = metrics.accuracy_score(target_label, pred_label)
-    else:
-        raise NotImplementedError
-    return accuracy, precision, recall, fscore, auc_score
-
-
-class AverageMeter(object):
-    """Computes and stores the average and current value"""
+class AverageMeter:
+    """Computes and stores the average and current value."""
 
     def __init__(self):
         self.reset()
@@ -518,12 +220,255 @@ class AverageMeter(object):
         self.avg = self.sum / self.count
 
 
-def adjust_learning_rate(optimizer, epoch, k):
-    """Sets the learning rate to the initial LR decayed by 10 every k epochs"""
-    assert type(k) is int
-    lr = args.lr * (0.1 ** (epoch // k))
-    for param_group in optimizer.param_groups:
-        param_group['lr'] = lr
+# =============================================================================
+# Training and Validation
+# =============================================================================
+def train_epoch(train_loader, model, criterion, optimizer, normalizer):
+    """Train for one epoch."""
+    losses = AverageMeter()
+    mae_errors = AverageMeter()
+
+    model.train()
+    for input_data, target, _, _ in train_loader:
+        if CUDA:
+            input_var = (
+                input_data[0].cuda(non_blocking=True),
+                input_data[1].cuda(non_blocking=True),
+                input_data[2].cuda(non_blocking=True),
+                [crys_idx.cuda(non_blocking=True) for crys_idx in input_data[3]]
+            )
+            target_normed = normalizer.norm(target).cuda(non_blocking=True)
+        else:
+            input_var = input_data
+            target_normed = normalizer.norm(target)
+
+        output = model(*input_var)
+        loss = criterion(output, target_normed)
+
+        # Denormalize for MAE calculation
+        output_denorm = normalizer.denorm(output.data.cpu())
+        mae_error = mae(output_denorm, target)
+        
+        losses.update(loss.data.cpu().item(), target.size(0))
+        mae_errors.update(mae_error.item(), target.size(0))
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    return losses.avg, mae_errors.avg
+
+
+def validate(val_loader, model, criterion, normalizer):
+    """Validate the model."""
+    losses = AverageMeter()
+    mae_errors = AverageMeter()
+
+    model.eval()
+    with torch.no_grad():
+        for input_data, target, _, _ in val_loader:
+            if CUDA:
+                input_var = (
+                    input_data[0].cuda(non_blocking=True),
+                    input_data[1].cuda(non_blocking=True),
+                    input_data[2].cuda(non_blocking=True),
+                    [crys_idx.cuda(non_blocking=True) for crys_idx in input_data[3]]
+                )
+                target_normed = normalizer.norm(target).cuda(non_blocking=True)
+            else:
+                input_var = input_data
+                target_normed = normalizer.norm(target)
+
+            output = model(*input_var)
+            loss = criterion(output, target_normed)
+
+            output_denorm = normalizer.denorm(output.data.cpu())
+            mae_error = mae(output_denorm, target)
+            
+            losses.update(loss.data.cpu().item(), target.size(0))
+            mae_errors.update(mae_error.item(), target.size(0))
+
+    return losses.avg, mae_errors.avg
+
+
+# =============================================================================
+# Main
+# =============================================================================
+def main():
+    data_root = args.data_options[0]
+    print(f"Loading dataset from: {data_root}")
+
+    # Load dataset with fixed seed=1234 for consistent ordering
+    dataset = CIFData(data_root, random_seed=SEED)
+    
+    # Get dataset info
+    num_targets = dataset.num_targets
+    structures, _, _, _ = dataset[0]
+    orig_atom_fea_len = structures[0].shape[-1]
+    nbr_fea_len = structures[1].shape[-1]
+    
+    print(f"Dataset size: {len(dataset)}")
+    print(f"Number of targets: {num_targets}")
+    print(f"Original atom feature length: {orig_atom_fea_len}")
+    print(f"Neighbor feature length: {nbr_fea_len}")
+
+    def objective(trial):
+        # =================================================================
+        # Hyperparameters to optimize
+        # =================================================================
+        # Network architecture
+        atom_fea_len = trial.suggest_categorical('atom_fea_len', [16, 32, 64, 128, 256])
+        h_fea_len = trial.suggest_categorical('h_fea_len', [16, 32, 64, 128, 256])
+        n_conv = trial.suggest_int('n_conv', 1, 5)
+        n_h = trial.suggest_int('n_h', 1, 3)
+        
+        # Learning parameters
+        lr = trial.suggest_float('lr', 1e-5, 1e-2, log=True)
+        momentum = trial.suggest_float('momentum', 0.5, 0.99)
+        weight_decay = trial.suggest_float('weight_decay', 0, 1e-3)
+        
+        print(f"\n=== Trial {trial.number} ===")
+        print(f"atom_fea_len={atom_fea_len}, h_fea_len={h_fea_len}, "
+              f"n_conv={n_conv}, n_h={n_h}")
+        print(f"lr={lr:.6f}, momentum={momentum:.3f}, weight_decay={weight_decay:.6f}")
+
+        # =================================================================
+        # Data splitting (consistent with x3mat_pl.py)
+        # =================================================================
+        total_size = len(dataset)
+        
+        # Step 1: Split test set with fixed seed=1234
+        test_len = int(total_size * TEST_RATIO)
+        trainval_len = total_size - test_len
+        generator_test = torch.Generator().manual_seed(1234)
+        trainval_data, _ = random_split(
+            dataset, [trainval_len, test_len], generator=generator_test
+        )
+        
+        # Step 2: Split train/val with seed=1234
+        train_len = int(trainval_len * TRAIN_RATIO / (TRAIN_RATIO + VAL_RATIO))
+        val_len = trainval_len - train_len
+        generator_trainval = torch.Generator().manual_seed(SEED)
+        train_set, val_set = random_split(
+            trainval_data, [train_len, val_len], generator=generator_trainval
+        )
+
+        train_loader = DataLoader(
+            train_set, batch_size=BATCH_SIZE, shuffle=True,
+            num_workers=0, collate_fn=collate_pool, pin_memory=False
+        )
+        val_loader = DataLoader(
+            val_set, batch_size=BATCH_SIZE, shuffle=False,
+            num_workers=0, collate_fn=collate_pool, pin_memory=False
+        )
+
+        # =================================================================
+        # Normalizer setup
+        # =================================================================
+        if len(dataset) < 500:
+            warnings.warn('Dataset has less than 500 data points.')
+            sample_data_list = [dataset[i] for i in range(len(dataset))]
+        else:
+            sample_data_list = [dataset[i] for i in sample(range(len(dataset)), 500)]
+        _, sample_target, _, _ = collate_pool(sample_data_list)
+        normalizer = Normalizer(sample_target)
+        # Keep normalizer on CPU, move tensors after norm/denorm
+
+        # =================================================================
+        # Model setup
+        # =================================================================
+        model = CrystalGraphConvNet(
+            orig_atom_fea_len=orig_atom_fea_len,
+            nbr_fea_len=nbr_fea_len,
+            atom_fea_len=atom_fea_len,
+            n_conv=n_conv,
+            h_fea_len=h_fea_len,
+            n_h=n_h,
+            num_targets=num_targets,
+            classification=False
+        )
+        if CUDA:
+            model.cuda()
+
+        criterion = nn.MSELoss()
+        optimizer = optim.SGD(
+            model.parameters(), lr=lr,
+            momentum=momentum, weight_decay=weight_decay
+        )
+
+        # =================================================================
+        # Training loop
+        # =================================================================
+        best_val_mae = float('inf')
+
+        for epoch in range(EPOCHS):
+            train_loss, train_mae = train_epoch(
+                train_loader, model, criterion, optimizer, normalizer
+            )
+            val_loss, val_mae = validate(
+                val_loader, model, criterion, normalizer
+            )
+
+            # Check for NaN
+            if val_mae != val_mae:
+                print('Exit due to NaN')
+                return float('inf')
+
+            best_val_mae = min(best_val_mae, val_mae)
+
+            if epoch % PRINT_FREQ == 0 or epoch == EPOCHS - 1:
+                print(f"Epoch {epoch}: train_loss={train_loss:.4f}, "
+                      f"train_mae={train_mae:.4f}, val_loss={val_loss:.4f}, "
+                      f"val_mae={val_mae:.4f}, best={best_val_mae:.4f}")
+
+            # Optuna pruning
+            trial.report(val_mae, epoch)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+
+        return best_val_mae
+
+    # Create Optuna study
+    study = optuna.create_study(
+        direction='minimize',
+        pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=50)
+    )
+    
+    # Resume from log file if provided
+    n_trials_total = args.n_trials
+    n_completed = 0
+    n_total_run = 0  # completed + pruned
+    
+    if args.resume_log is not None:
+        print(f"\nResuming from log file: {args.resume_log}")
+        completed_trials, n_total_run = parse_log_file(args.resume_log)
+        n_completed = add_historical_trials(study, completed_trials)
+        n_pruned = n_total_run - n_completed
+        print(f"Loaded {n_completed} completed trials from log file.")
+        print(f"Previously pruned trials: {n_pruned}")
+        print(f"Total trials already run: {n_total_run}")
+        if n_completed > 0:
+            print(f"Best value so far: {study.best_value:.4f}")
+            print(f"Best trial number: {study.best_trial.number}")
+    
+    # Use total trials run (including pruned) for remaining calculation
+    n_remaining = n_trials_total - n_total_run
+    
+    if n_remaining <= 0:
+        print(f"\nAlready ran {n_total_run} trials (target: {n_trials_total}). Nothing to do.")
+    else:
+        print(f"\nWill run {n_remaining} more trials (already run: {n_total_run}, total target: {n_trials_total})")
+        study.optimize(objective, n_trials=n_remaining)
+
+    # Print results
+    print("\n" + "=" * 60)
+    print("Optimization completed!")
+    print("=" * 60)
+    print(f"Best trial: {study.best_trial.number}")
+    print(f"Best value (MAE): {study.best_value:.4f}")
+    print("Best parameters:")
+    for key, value in study.best_params.items():
+        print(f"  {key}: {value}")
 
 
 if __name__ == '__main__':

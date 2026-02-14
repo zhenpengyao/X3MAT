@@ -14,32 +14,12 @@ from torch.utils.data import random_split
 import json
 import pandas as pd
 
-# For reproducible results.
-# See also -> https://pytorch.org/docs/stable/notes/randomness.html
+
 np.random.seed(42)
 torch.manual_seed(42)
 random.seed(42)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-def minmax_target(targets):
-    min_target = np.min(targets)
-    max_target = np.max(targets)
-    targets = np.array(targets)
-    targets = (targets - min_target) / (max_target - min_target)
-    print("min target", min_target)
-    print("max target", max_target)
-    
-    return targets
-
-
-def log_target(targets, scale_factor=1): #1000 for lza, 0.05 for coremof
-    import math
-    targets = np.array(targets) * scale_factor
-    targets = np.array(targets) + 1
-    targets = [math.log(x) for x in targets]
-    
-    return np.array(targets)
 
 def load_data(dir_batch, path_to_csv):
     with open(f'{dir_batch}/names.json', 'r') as fhand:
@@ -74,44 +54,64 @@ def load_data_mix(dir_batch, path_to_csv):
 
 # Load training data.
 
-# X, y, names = load_data( # IZA
-#         'data/lza_zeolite_voxel_nostd',
-#         'datasets/targets_names_cifs.unitvol.zeolite.order.nostd.csv',
-#         )
-
 X, y, names = load_data( # IZA
-        'data/lza_zeolite_voxel',
-        'data/iza/targets_names_cifs.std.csv',
+        'data/iza/zeolite_voxel',
+        'data/iza/targets_names_cifs.per_vol.csv',
         )
 
 # X, y, names = load_data( # CoreMOF
 #         'data/coremof_voxel',
-#         'data/coremof/targets_names_cifs.mof.clean.cc.csv'
+#         'data/coremof/targets_names_cifs.mof.clean.per_vol.csv'
 #         )
 
 
-# y = log_target(y, 1000)
-# y = minmax_target(y).astype('float32')
-# y = y.astype('float32')
+# X, y, names = load_data_mix( # CoreMOF
+#         'data/coremof_voxel',
+#         'data/coremof/targets_names_cifs.mix.clean.per_vol.csv'
+#         )
+out_features = 1
 
-train_size = int(0.8 * len(X))
-test_size = len(X) - train_size
-X_train, X_val = random_split(
-    X, [train_size, test_size]
-    )
-y_train, y_val = random_split(
-    y, [train_size, test_size]
-    )
-names_train, names_val = random_split(
-    names, [train_size, test_size]
-    )
+# Split ratios matching x3mat_pl.py
+TRAIN_RATIO = 0.7
+VAL_RATIO = 0.15
+TEST_RATIO = 0.15
 
-X_train = X_train.dataset
-X_val = X_val.dataset
-y_train = y_train.dataset
-y_val = y_val.dataset
-names_train = names_train.dataset
-names_val = names_val.dataset
+total_size = len(X)
+# Two-step splitting to match x3mat_pl.py:
+# Step 1: Split test set with fixed seed=1234 (test set is always the same)
+test_len = int(total_size * TEST_RATIO)
+trainval_len = total_size - test_len
+generator_test = torch.Generator().manual_seed(1234)
+idx_trainval, idx_test = random_split(
+    range(total_size),
+    [trainval_len, test_len],
+    generator=generator_test,
+)
+# Step 2: Split train/val with seed=42
+train_len = int(trainval_len * TRAIN_RATIO / (TRAIN_RATIO + VAL_RATIO))
+val_len = trainval_len - train_len
+generator_trainval = torch.Generator().manual_seed(1234)
+idx_train, idx_val = random_split(
+    idx_trainval,
+    [train_len, val_len],
+    generator=generator_trainval,
+)
+
+def _select(arr, subset):
+    indices = subset.indices if hasattr(subset, "indices") else subset
+    return arr[indices]
+
+X_train = _select(X, idx_train)
+X_val = _select(X, idx_val)
+X_test = _select(X, idx_test)
+
+y_train = _select(y, idx_train)
+y_val = _select(y, idx_val)
+y_test = _select(y, idx_test)
+
+names_train = _select(np.array(names), idx_train)
+names_val = _select(np.array(names), idx_val)
+names_test = _select(np.array(names), idx_test)
 
 # Transformations for standardization + data augmentation.
 standardization = transforms.Normalize(X_train.mean(), X_train.std())
@@ -127,11 +127,16 @@ X_train, X_val = [X.reshape(X.shape[0], 1, *X.shape[1:]) for X in [X_train, X_va
 # Create the dataloaders.
 train_loader = DataLoader(
         CustomDataset(X=X_train, y=y_train, transform_X=augmentation),
-        batch_size=32, shuffle=True, pin_memory=True,
+        batch_size=32, shuffle=True, pin_memory=True, drop_last=True
         )
 
 val_loader = DataLoader(
         CustomDataset(X=X_val, y=y_val, transform_X=standardization),
+        batch_size=32, pin_memory=True,
+        )
+
+test_loader = DataLoader(
+        CustomDataset(X=X_test, y=y_test, transform_X=standardization),
         batch_size=32, pin_memory=True,
         )
 
@@ -152,7 +157,7 @@ def objective(trial):
         "f1" : f1, 
         "f2" : f2, 
         "drop_rate" : drop_rate,
-        "out_features": 1
+        "out_features": out_features
     }
 
     net = RetNet(**model_params).to(device)
@@ -162,7 +167,7 @@ def objective(trial):
     # Define the learning rate scheduler.
     scheduler = optim.lr_scheduler.StepLR(
         optimizer, step_size=10,
-        gamma=gamma, verbose=False
+        gamma=gamma, 
     )
 
     # Initialize weights.
@@ -176,7 +181,7 @@ def objective(trial):
     # Train the model
     mae = model.train(
         train_loader=train_loader, val_loader=val_loader,
-        metric=r2_score, epochs=300, scheduler=scheduler,
+        metric=r2_score, epochs=200, scheduler=scheduler,
         device=device, verbose=False, val_loss_freq=1
     )
 

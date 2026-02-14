@@ -7,24 +7,6 @@ import json
 from pymatgen.core.periodic_table import Element
 import multiprocessing as mp
 
-def minmax_target(targets):
-    min_target = np.min(targets)
-    max_target = np.max(targets)
-    targets = np.array(targets)
-    targets = (targets - min_target) / (max_target - min_target)
-    print("min target", min_target)
-    print("max target", max_target)
-    
-    return targets
-
-
-def log_target(targets, scale_factor=1): #1000 for lza, 0.05 for coremof
-    import math
-    targets = np.array(targets) * scale_factor
-    targets = np.array(targets) + 1
-    targets = [math.log(x) for x in targets]
-    
-    return np.array(targets)
 
 def make_element_list(structures, retrun_count=False):
     elements = set()
@@ -73,8 +55,7 @@ if __name__ == "__main__":
     
     targets = target_name_dicts['targets']
 
-    # targets = log_target(targets, scale_factor=0.05)
-    # targets = minmax_target(targets)
+
     id_prop_csv_path = os.path.join(cif_export_dir, "id_prop.csv")
     data_dict = {'names': names, 'targets': targets}
     

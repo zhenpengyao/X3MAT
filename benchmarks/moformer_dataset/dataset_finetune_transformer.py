@@ -52,7 +52,6 @@ class MOF_ID_Dataset(Dataset):
 
     def __init__(self, data, tokenizer, num_labels=1):
         self.data = data
-        #     self.data = data[:int(len(data)*use_ratio)]
         self.mofid = self.data[:, 0].astype(str)
         self.tokens = np.array(
             [
@@ -70,7 +69,19 @@ class MOF_ID_Dataset(Dataset):
             self.label = []
             for i in range(len(data_list)):
                 self.label.append(eval(data_list[i]))
-
+        densities = None
+        if self.data.shape[1] >= 3:
+            densities = self.data[:, 2].astype(float)
+        self.densities = torch.tensor(densities, dtype=torch.float32) if densities is not None else None
+        self.gas_mol_mass = None
+        if self.data.shape[1] >= 4:
+            gas_mass_raw = self.data[:, 3]
+            try:
+                gas_list = eval(gas_mass_raw[0])
+            except Exception:
+                gas_list = None
+            if gas_list is not None:
+                self.gas_mol_mass = torch.tensor(gas_list, dtype=torch.float32)
         self.tokenizer = tokenizer
 
     def __len__(self):
@@ -85,7 +96,10 @@ class MOF_ID_Dataset(Dataset):
         else:
             y = torch.tensor(np.asarray(self.label[index])).view(-1, 1)
 
-        return X, y.float()
+        density = None
+        if self.densities is not None:
+            density = self.densities[index]
+        return X, y.float(), density
 
 
 class MOF_pretrain_Dataset(Dataset):

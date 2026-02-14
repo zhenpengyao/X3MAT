@@ -16,7 +16,7 @@ import time
 import warnings
 import numpy as np
 import pandas as pd
-from random import sample
+import random
 from sklearn import metrics
 from datetime import datetime
 
@@ -27,21 +27,76 @@ import torch.optim as optim
 from torch.autograd import Variable
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.tensorboard import SummaryWriter
+from torchmetrics.functional import r2_score
 from moformer_dataset.dataset_finetune_transformer import MOF_ID_Dataset
 # from dataset.dataset_finetune import collate_pool, get_train_val_test_loader
 #from model.cgcnn_finetune import CrystalGraphConvNet
 
-import warnings
-warnings.simplefilter("ignore")
-warnings.warn("deprecated", UserWarning)
-warnings.warn("deprecated", FutureWarning)
+# Seed for reproducibility (matching x3mat_pl.py)
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+print("Using seed:", SEED)
+
+# Split ratios matching x3mat_pl.py
+TRAIN_RATIO = 0.7
+VAL_RATIO = 0.15
+TEST_RATIO = 0.15
+
+# Early stopping configuration
+EARLY_STOPPING_PATIENCE = 20
+
+# warnings.simplefilter("ignore")
+# warnings.warn("deprecated", UserWarning)
+# warnings.warn("deprecated", FutureWarning)
 
 out_dim = 2
+
+def ensure_gas_mol_mass(dataset):
+    """Ensure dataset has gas_mol_mass attribute. If not found, inject default values.
+    """
+    if hasattr(dataset, "gas_mol_mass") and dataset.gas_mol_mass is not None:
+        return dataset
+        
+    print("WARNING: 'gas_mol_mass' not found in dataset. Injecting default values.")
+    print("NOTE: Set gas_mol_mass in your dataset class for custom gas compositions.")
+    
+    try:
+        sample = dataset[0]
+        # MOformer returns (X, y, density) or (X, y)
+        # Check index 1 (target)
+        target = sample[1]
+        
+        dim = 1
+        if isinstance(target, torch.Tensor):
+            dim = target.numel()
+        elif hasattr(target, "__len__"):
+            dim = len(target)
+        
+        if dim == 1:
+             dataset.gas_mol_mass = [28.0134] # N2
+        elif dim == 2:
+             dataset.gas_mol_mass = [44.0095, 28.0134] # CO2, N2
+        else:
+             print(f"WARNING: Unknown target dimension {dim}. Defaulting to N2 for all.")
+             dataset.gas_mol_mass = [28.0134] * dim
+
+    except Exception as e:
+        print(f"WARNING: Failed to infer target dimension: {e}. Defaulting to N2.")
+        dataset.gas_mol_mass = [28.0134]
+    
+    return dataset
 
 def _save_config_file(model_checkpoints_folder):
     if not os.path.exists(model_checkpoints_folder):
         os.makedirs(model_checkpoints_folder)
-        shutil.copy('./config_ft_transformer.yaml', os.path.join(model_checkpoints_folder, 'config_ft_transformer.yaml'))
+        shutil.copy('./data/coremof/config_ft_transformer.yaml', os.path.join(model_checkpoints_folder, 'config_ft_transformer.yaml'))
 
 def filter_error_mofids(mofids):
 
@@ -57,7 +112,7 @@ class FineTune(object):
         self.device = self._get_device()
         self.writer = SummaryWriter(log_dir=log_dir)
 
-        self.random_seed = self.config['dataloader']['randomSeed']
+        self.random_seed = SEED
 
         # self.mofdata = np.load(self.config['dataset']['dataPath'], allow_pickle=True)
         with open(self.config['dataset']['dataPath']) as f:
@@ -67,29 +122,75 @@ class FineTune(object):
         self.vocab_path = self.config['vocab_path']
         self.tokenizer = MOFTokenizer(self.vocab_path, model_max_length = 512, padding_side='right')
 
-
-        # self.train_data, self.valid_data, self.test_data = split_data(
-        #     self.mofdata, valid_ratio = self.config['dataloader']['valid_ratio'], test_ratio = self.config['dataloader']['test_ratio'], 
-        #     randomSeed= self.config['dataloader']['randomSeed']
-        # )
         
         print("Length of the dataset: ", len(self.mofdata))
         del_idx = filter_error_mofids(self.mofdata[:, 0])
-        self.mofdata = np.delete(self.mofdata, del_idx, axis=0)
-        print("Length of the dataset after filtering: ", len(self.mofdata))
+        del_idx_set = set(del_idx)
         
+        # Replace invalid MOF IDs with a valid dummy to prevent Tokenizer crash during Dataset init.
+        # These indices are recorded in del_idx_set and will be filtered out after indices generation,
+        # so this dummy data will never be used in training/validation/testing.
+        if len(del_idx) > 0:
+            # Find a valid example to copy
+            valid_example = None
+            for i in range(len(self.mofdata)):
+                if i not in del_idx_set:
+                    valid_example = self.mofdata[i, 0]
+                    break
+            
+            if valid_example is None:
+                # Fallback if somehow everything is invalid (unlikely)
+                valid_example = "C&&pcu" 
+                
+            # Replace invalid entries
+            for i in del_idx:
+                self.mofdata[i, 0] = valid_example
+
+        # self.mofdata = np.delete(self.mofdata, del_idx, axis=0) # Removed pre-filtering
+        # print("Length of the dataset after filtering: ", len(self.mofdata))
         
-        torch.manual_seed(42)
-        train_size = int(0.8 * len(self.mofdata))
-        valid_size = len(self.mofdata) - train_size
+        # Two-step splitting matching x3mat_pl.py (70/15/15)
+        total_size = len(self.mofdata)
+        
+        # Step 1: Split test set with fixed seed=1234
+        test_len = int(total_size * TEST_RATIO)
+        trainval_len = total_size - test_len
+        
+        # Manual splitting to match 2d_hist logic AND allow post-filtering
+        generator_test = torch.Generator().manual_seed(1234)
+        indices = torch.randperm(total_size, generator=generator_test).tolist()
+        
+        trainval_indices = indices[:trainval_len]
+        test_indices = indices[trainval_len:]
         
         self.dataset = MOF_ID_Dataset(data = self.mofdata, tokenizer = self.tokenizer, num_labels=out_dim)
-        self.train_dataset, self.valid_dataset = torch.utils.data.random_split(
-            self.dataset, [train_size, valid_size]
-        )
+        self.dataset = ensure_gas_mol_mass(self.dataset)
         
-        # self.train_data, self.valid_data = torch.utils.data.random_split(
-        #     self.mofdata, [train_size, valid_size]
+        # Step 2: Split train/val with seed=1234 (applied to trainval subset)
+        train_len = int(trainval_len * TRAIN_RATIO / (TRAIN_RATIO + VAL_RATIO))
+        val_len = trainval_len - train_len
+        
+        generator_trainval = torch.Generator().manual_seed(SEED)
+        
+        # Permute the trainval_indices
+        trainval_perm = torch.randperm(len(trainval_indices), generator=generator_trainval).tolist()
+        
+        train_indices = [trainval_indices[i] for i in trainval_perm[:train_len]]
+        val_indices = [trainval_indices[i] for i in trainval_perm[train_len:]]
+        
+        # Step 3: Filter out error MOFs (Post-filtering)
+        train_indices = [i for i in train_indices if i not in del_idx_set]
+        val_indices = [i for i in val_indices if i not in del_idx_set]
+        test_indices = [i for i in test_indices if i not in del_idx_set]
+
+        print(f"Final sizes after filtering - Train: {len(train_indices)}, Val: {len(val_indices)}, Test: {len(test_indices)}")
+
+        self.train_dataset = torch.utils.data.Subset(self.dataset, train_indices)
+        self.valid_dataset = torch.utils.data.Subset(self.dataset, val_indices)
+        self.test_dataset = torch.utils.data.Subset(self.dataset, test_indices)
+        
+        # self.train_data, self.valid_data, self.test_data = torch.utils.data.random_split(
+        #     self.mofdata, [train_size, valid_size, test_size]
         # )    
         
         # self.train_dataset = MOF_ID_Dataset(data = self.train_data, tokenizer = self.tokenizer)
@@ -106,14 +207,16 @@ class FineTune(object):
         shuffle=False, pin_memory = False
         )
 
-        # self.test_loader = DataLoader(
-        # self.test_dataset, batch_size=self.config['batch_size'], num_workers=self.config['num_workers'], drop_last=False, 
-        # shuffle=False, pin_memory = False
-        # )
+        self.test_loader = DataLoader(
+        self.test_dataset, batch_size=self.config['batch_size'], num_workers=self.config['num_workers'], drop_last=False, 
+        shuffle=False, pin_memory = False
+        )
 
         self.criterion = nn.MSELoss()
 
-        self.normalizer = Normalizer(torch.tensor(self.train_dataset.dataset.label))
+        train_labels = [self.dataset.label[i] for i in self.train_dataset.indices]
+        self.normalizer = Normalizer(torch.tensor(train_labels))
+        self.best_checkpoint_path = None
 
 
     def _get_device(self):
@@ -137,7 +240,6 @@ class FineTune(object):
 
         model_transformer = self._load_pre_trained_weights(self.transformer)
 
-
         model = TransformerRegressor(transformer=model_transformer, d_model=512, out_dim=out_dim).to(self.device)
         
         if self.config['cuda']:
@@ -149,7 +251,7 @@ class FineTune(object):
         #print(pytorch_total_params)
         layer_list = []
         for name, param in model.named_parameters():
-            if 'fc_out' in name:
+            if 'regressionHead' in name:
                 print(name, 'new layer')
                 layer_list.append(name)
         params = list(map(lambda x: x[1],list(filter(lambda kv: kv[0] in layer_list, model.named_parameters()))))
@@ -172,18 +274,23 @@ class FineTune(object):
         model_checkpoints_folder = os.path.join(self.writer.log_dir, 'checkpoints')
 
         # save config file
-        # _save_config_file(model_checkpoints_folder)
+        _save_config_file(model_checkpoints_folder)
 
         n_iter = 0
         valid_n_iter = 0
         best_valid_loss = np.inf
         best_valid_mae = np.inf
         best_valid_roc_auc = 0
+        best_checkpoint_path = None
+        
+        # Early stopping variables
+        early_stopping_counter = 0
+        best_model_state = None
 
         model.train()
 
         for epoch_counter in range(self.config['epochs']):
-            for bn, (inputs, target) in enumerate(self.train_loader):
+            for bn, (inputs, target, density) in enumerate(self.train_loader):
                 if self.config['cuda']:
                     input_var = inputs.to(self.device)
                 else:
@@ -199,7 +306,7 @@ class FineTune(object):
                 # compute output
                 output = model(input_var)
 
-                loss = self.criterion(output, target_var)
+                loss = self.criterion(output.view(-1), target_var.view(-1))
 
                 if bn % self.config['log_every_n_steps'] == 0:
                     self.writer.add_scalar('train_loss', loss.item(), global_step=n_iter)
@@ -217,13 +324,29 @@ class FineTune(object):
                 if valid_mae < best_valid_mae:
                     # save the model weights
                     best_valid_mae = valid_mae
-                    # torch.save(model.state_dict(), os.path.join(model_checkpoints_folder, 'model.pth'))
+                    early_stopping_counter = 0
+                    best_model_state = model.state_dict().copy()
+                    checkpoint_path = os.path.join(model_checkpoints_folder, 'model.pth')
+                    torch.save(model.state_dict(), checkpoint_path)
+                    best_checkpoint_path = checkpoint_path
+                    self.best_checkpoint_path = checkpoint_path
+                else:
+                    early_stopping_counter += 1
+                    print(f"Epoch {epoch_counter}: No improvement (patience: {early_stopping_counter}/{EARLY_STOPPING_PATIENCE})")
 
                 self.writer.add_scalar('valid_loss', valid_loss, global_step=valid_n_iter)
                 valid_n_iter += 1
+                
+                # Early stopping check
+                if early_stopping_counter >= EARLY_STOPPING_PATIENCE:
+                    print(f'\nEarly stopping triggered after {epoch_counter + 1} epochs (no improvement for {EARLY_STOPPING_PATIENCE} epochs)')
+                    if best_model_state is not None:
+                        model.load_state_dict(best_model_state)
+                    break
             
         self.model = model
         print("Best validation MAE: ", best_valid_mae)
+        self.best_checkpoint_path = best_checkpoint_path
            
     def _load_pre_trained_weights(self, model):
         try:
@@ -255,7 +378,7 @@ class FineTune(object):
 
         with torch.no_grad():
             model.eval()
-            for bn, (inputs, target) in enumerate(valid_loader):
+            for bn, (inputs, target, density) in enumerate(valid_loader):
                 if self.config['cuda']:
                     input_var = inputs.to(self.device)
                 else:
@@ -271,9 +394,9 @@ class FineTune(object):
                 # compute output
                 output = model(input_var)
         
-                loss = self.criterion(output, target_var)
+                loss = self.criterion(output.view(-1), target_var.view(-1))
 
-                mae_error = mae(self.normalizer.denorm(output.data.cpu()), target)
+                mae_error = mae(self.normalizer.denorm(output.data.cpu()).view(-1), target.view(-1))
                 losses.update(loss.data.cpu().item(), target.size(0))
                 mae_errors.update(mae_error, target.size(0))
 
@@ -293,21 +416,23 @@ class FineTune(object):
         # test steps
         print('Test on test set')
         model_path = os.path.join(self.writer.log_dir, 'checkpoints', 'model.pth')
-        print(model_path)
-        state_dict = torch.load(model_path, map_location=self.device)
-        self.model.load_state_dict(state_dict)
-        print("Loaded trained model with success.")
+        if os.path.exists(model_path):
+            state_dict = torch.load(model_path, map_location=self.device)
+            self.model.load_state_dict(state_dict)
+            print("Loaded trained model with success.")
+        else:
+            print("Best checkpoint not found; using last model weights.")
 
         losses = AverageMeter()
         mae_errors = AverageMeter()
         
         test_targets = []
         test_preds = []
-        test_cif_ids = []
+        test_densities = []
 
         with torch.no_grad():
             self.model.eval()
-            for bn, (inputs, target) in enumerate(self.test_loader):
+            for bn, (inputs, target, density) in enumerate(self.test_loader):
 
                 input_var = inputs.to(self.device)
                 
@@ -321,16 +446,17 @@ class FineTune(object):
                 # compute output
                 output = self.model(input_var)
         
-                loss = self.criterion(output, target_var)
+                loss = self.criterion(output.view(-1), target_var.view(-1))
 
-                mae_error = mae(self.normalizer.denorm(output.data.cpu()), target)
+                mae_error = mae(self.normalizer.denorm(output.data.cpu()).view(-1), target.view(-1))
                 losses.update(loss.data.cpu().item(), target.size(0))
                 mae_errors.update(mae_error, target.size(0))
                 
                 test_pred = self.normalizer.denorm(output.data.cpu())
                 test_target = target
-                test_preds += test_pred.view(-1).tolist()
-                test_targets += test_target.view(-1).tolist()
+                test_preds.append(test_pred)
+                test_targets.append(test_target)
+                test_densities.append(density)
 
             print('Test: [{0}/{1}], '
                     'Loss {loss.val:.4f} ({loss.avg:.4f}), '
@@ -338,31 +464,91 @@ class FineTune(object):
                 bn, len(self.valid_loader), loss=losses,
                 mae_errors=mae_errors))
             
+        test_preds = torch.cat(test_preds, dim=0)
+        test_targets = torch.cat(test_targets, dim=0)
+        test_densities = torch.cat(test_densities, dim=0)
 
         with open(os.path.join(self.writer.log_dir, 'test_results.csv'), 'w') as f:
             writer = csv.writer(f)
-            # for cif_id, target, pred in zip(test_cif_ids, test_targets,
-            #                                 test_preds):
-            #     writer.writerow((cif_id, target, pred))
-            for target, pred in zip(test_targets, test_preds):
+            # Flatten for CSV writing if needed or iterate rows
+            flat_preds = test_preds.view(-1).tolist()
+            flat_targets = test_targets.view(-1).tolist()
+            for target, pred in zip(flat_targets, flat_preds):
                 writer.writerow((target, pred))
         
         self.model.train()
 
         print('MAE {mae_errors.avg:.3f}'.format(mae_errors=mae_errors))
-        return losses.avg, mae_errors.avg
+
+        preds_tensor = test_preds  # Already tensor
+        targets_tensor = test_targets  # Already tensor
+
+        # # ====== Only applied in MOF N2 dataset ======
+        # CM3PERCM3_TO_GL = 1.24915
+        # preds_tensor = preds_tensor * CM3PERCM3_TO_GL
+        # targets_tensor = targets_tensor * CM3PERCM3_TO_GL
+        # # ====== End of MOF N2 adjustment ======
+
+        densities_tensor = torch.tensor(test_densities, dtype=preds_tensor.dtype).view(-1, 1)
+
+        # g/L metrics
+        diff = preds_tensor - targets_tensor
+        mae_val = torch.mean(torch.abs(diff))
+        rmse = torch.sqrt(torch.mean(diff ** 2))
+        r2_val = r2_score(preds_tensor.view(-1), targets_tensor.view(-1))
+        denom = torch.clamp(targets_tensor.abs(), min=1e-8)
+        mape = torch.mean(torch.abs(diff) / denom) * 100.0
+
+        # cm³/g metrics
+        CMP_PER_MOL = 22414.0
+        gas_mol_mass = torch.as_tensor(self.dataset.gas_mol_mass, dtype=preds_tensor.dtype).view(1, -1)
+        factor = CMP_PER_MOL / gas_mol_mass / (densities_tensor * 1000.0)
+        preds_cm3g = preds_tensor * factor
+        targets_cm3g = targets_tensor * factor
+        cm3_diff = preds_cm3g - targets_cm3g
+        cm3_flat_diff = cm3_diff.view(-1)
+        cm3_mae = torch.mean(torch.abs(cm3_flat_diff))
+        cm3_rmse = torch.sqrt(torch.mean(cm3_flat_diff ** 2))
+        cm3_r2 = r2_score(preds_cm3g.view(-1), targets_cm3g.view(-1))
+        cm3_denom = torch.clamp(targets_cm3g.view(-1).abs(), min=1e-8)
+        cm3_mape = torch.mean(torch.abs(cm3_flat_diff) / cm3_denom) * 100.0
+
+        print(
+            f"Test (g/L) MAE: {mae_val.item():.6f}, "
+            f"RMSE: {rmse.item():.6f}, "
+            f"R2: {r2_val.item():.6f}, "
+            f"MAPE: {mape.item():.6f}%"
+        )
+        print(
+            f"Test (cm3/g) MAE: {cm3_mae.item():.6f}, "
+            f"RMSE: {cm3_rmse.item():.6f}, "
+            f"R2: {cm3_r2.item():.6f}, "
+            f"MAPE: {cm3_mape.item():.6f}%"
+        )
+
+        return (
+            losses.avg,
+            mae_errors.avg,
+            rmse.item(),
+            r2_val.item(),
+            mape.item(),
+            cm3_mae.item(),
+            cm3_rmse.item(),
+            cm3_r2.item(),
+            cm3_mape.item(),
+        )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description='Transformer finetuning')
-    parser.add_argument('--seed', default=1, type=int,
-                        metavar='Seed', help='random seed for splitting data (default: 42)')
+    # parser = argparse.ArgumentParser(description='Transformer finetuning')
+    # parser.add_argument('--seed', default=1, type=int,
+    #                     metavar='Seed', help='random seed for splitting data (default: 42)')
 
-    args = parser.parse_args(sys.argv[1:])
+    # args = parser.parse_args(sys.argv[1:])
 
     config = yaml.load(open("data/coremof/config_ft_transformer.yaml", "r"), Loader=yaml.FullLoader)
     print(config)
-    config['dataloader']['randomSeed'] = args.seed
+    # config['dataloader']['randomSeed'] = args.seed
 
     # if 'hMOF' in config['dataset']['data_name']:
     #     # task_name = 'hMOF'
@@ -382,11 +568,11 @@ if __name__ == "__main__":
         ftf = config['fine_tune_from'].split('/')[-1]
         ptw = config['trained_with']
 
-    seed = config['dataloader']['randomSeed']
+    # seed = config['dataloader']['randomSeed']
 
     log_dir = os.path.join(
         'training_results/finetuning/Transformer',
-        'Trans_{}_{}_{}'.format(ptw,task_name,seed)
+        'Trans_{}_{}_{}'.format(ptw,task_name,SEED)
     )
 
     if not os.path.exists(log_dir):
@@ -394,14 +580,14 @@ if __name__ == "__main__":
 
     fine_tune = FineTune(config, log_dir)
     fine_tune.train()
-    # loss, metric = fine_tune.test()
+    loss, metric, test_rmse, test_r2, test_mape, test_mass_mae, test_mass_rmse, test_mass_r2, test_mass_mape = fine_tune.test()
 
-    # # fn = 'Trans_{}_{}_{}.csv'.format(ftf, task_name,seed)
-    # fn = 'Trans_{}_{}_{}.csv'.format(ptw,task_name,seed)
-    # print(fn)
-    # df = pd.DataFrame([[loss, metric.item()]])
-    # df.to_csv(
-    #     os.path.join(log_dir, fn),
-    #     mode='a', index=False, header=False
-    # )
+    # fn = 'Trans_{}_{}_{}.csv'.format(ftf, task_name,seed)
+    fn = 'Trans_{}_{}_{}.csv'.format(ptw,task_name,SEED)
+    print(fn)
+    df = pd.DataFrame([[loss, metric.item()]])
+    df.to_csv(
+        os.path.join(log_dir, fn),
+        mode='a', index=False, header=False
+    )
     

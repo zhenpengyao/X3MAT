@@ -5,6 +5,8 @@ from utils import make_element_list, get_element_onehot, find_neighbor_atoms, ge
 from data import MOFDataset
 import multiprocessing as mp
 import pandas as pd
+import joblib
+import pickle
 
 def pal_process_function(fn, args, cores):
     with mp.Pool(cores) as pool:
@@ -66,10 +68,13 @@ if __name__ == "__main__":
     centers = list(centers)
 
     # build dataset
-    dataset = MOFDataset(neighbor_lists, atom_types, targets, cif_names, ELEMENT_LIST, centers)
+    dataset = MOFDataset(neighbor_lists, atom_types, targets, cif_names, cifs, ELEMENT_LIST, centers)
 
     # save
-    import joblib
-    joblib.dump(dataset, "data/coremof/dataset_mix_onehot_r6s4.per_vol.shrink.pkl")
-    # joblib.dump(dataset, "data/qmof/dataset_qmof_onehot_r6s3.all.shrink.pkl")
-    
+    joblib.dump(
+    dataset, 
+    "data/coremof/dataset_mix_onehot_r6s4.per_vol.shrink.pkl",
+        compress=("zlib", 3),
+        protocol=pickle.HIGHEST_PROTOCOL,
+)
+

@@ -11,12 +11,19 @@ import matplotlib.pyplot as plt
 from torch import nn
 
 class CNNModel(nn.Module):
-    def __init__(self, conv1_out_channels, conv2_out_channels, fc1_out_features, target_features=1):
+    def __init__(self, conv1_out_channels, conv2_out_channels, fc1_out_features, input_shape, target_features=1):
         super(CNNModel, self).__init__()
         self.conv1 = nn.Conv2d(1, conv1_out_channels, kernel_size=3, stride=1, padding=1)
         self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
         self.conv2 = nn.Conv2d(conv1_out_channels, conv2_out_channels, kernel_size=3, stride=1, padding=1)
-        self.fc1 = nn.Linear(conv2_out_channels * 8 , fc1_out_features) # TODO 4 ? 12 ?
+        
+        h, w = input_shape
+        # After two 2x2 poolings
+        h = h // 2 // 2
+        w = w // 2 // 2
+        flattened_size = conv2_out_channels * h * w
+        
+        self.fc1 = nn.Linear(flattened_size, fc1_out_features)
         self.fc2 = nn.Linear(fc1_out_features, target_features)
         self.relu = nn.ReLU()
         self.sigmoid = nn.Sigmoid()
@@ -33,9 +40,9 @@ class CNNModel(nn.Module):
 
 class fourLayerMLPModel(nn.Module):
     # linear -> relu -> dropout -> linear -> relu -> linear -> relu -> linear
-    def __init__(self, fc1_out_features, fc2_out_features, fc3_out_features, dropout_rate, target_features=1):
+    def __init__(self, input_features, fc1_out_features, fc2_out_features, fc3_out_features, dropout_rate, target_features=1):
         super(fourLayerMLPModel, self).__init__()
-        self.fc1 = nn.Linear(119, fc1_out_features)
+        self.fc1 = nn.Linear(input_features, fc1_out_features)
         self.fc2 = nn.Linear(fc1_out_features, fc2_out_features)
         self.fc3 = nn.Linear(fc2_out_features, fc3_out_features)
         self.fc4 = nn.Linear(fc3_out_features, target_features)
@@ -52,10 +59,30 @@ class fourLayerMLPModel(nn.Module):
         return x
     
 class hist2dDataset(Dataset):
-    def __init__(self, names, targets, hist):
+    def __init__(self, names, targets, hist, cifs=None, gas_mol_mass=None):
         self.hist = hist
         self.targets = targets
         self.names = names
+        self.cifs = None
+        self.gas_mol_mass = None
+
+        if cifs is not None:
+            if len(cifs) != len(names):
+                raise ValueError("Length of cifs must match number of samples.")
+            self.cifs = np.array(cifs)
+
+        target_dim = 1
+        targets_arr = np.asarray(targets)
+        if targets_arr.ndim > 1:
+            target_dim = targets_arr.shape[1]
+
+        if gas_mol_mass is not None:
+            gas_mol_mass_arr = np.asarray(gas_mol_mass, dtype=np.float32)
+            if gas_mol_mass_arr.shape[0] != target_dim:
+                raise ValueError(
+                    f"gas_mol_mass length ({gas_mol_mass_arr.shape[0]}) must match targets second dimension ({target_dim})."
+                )
+            self.gas_mol_mass = gas_mol_mass_arr
     
         
     def __len__(self):
@@ -63,7 +90,10 @@ class hist2dDataset(Dataset):
 
     def __getitem__(self, idx):
         hist = self.hist[idx]
-        return hist, self.targets[idx], self.names[idx] 
+        cif = None
+        if self.cifs is not None:
+            cif = self.cifs[idx]
+        return hist, self.targets[idx], self.names[idx], cif
     
     def draw_image(self, idx):
         plt.imshow(self.hist[idx, :, :])
@@ -80,23 +110,6 @@ class hist2dDataset(Dataset):
         print(self.targets[idx])
         print(self.names[idx])
         
-    def minmax_target(self):
-        # print(sum(np.array(self.targets) > 25))
-        # for i, t in enumerate(self.targets):
-        #     if t > 25:
-        #         self.targets[i] = 25
-        self.min_target = np.min(self.targets)
-        self.max_target = np.max(self.targets)
-        self.targets = np.array(self.targets)
-        self.targets = (self.targets - self.min_target) / (self.max_target - self.min_target)
-        print("min target", self.min_target)
-        print("max target", self.max_target)
-            
-    
-    def log_target(self, scale):
-        self.targets = np.array(self.targets) * scale # 1000 for zeolites
-        self.targets = np.array(self.targets) + 1     
-        self.targets = [math.log(x) for x in self.targets]
 
 def get_2d_hist(grid_file, e_min_max, v_min_max, e_wid, v_wid):
     
@@ -185,24 +198,26 @@ def _get_2d_hist(args):
 
 if __name__ == "__main__":
 
-
-    target_name_dicts = pd.read_csv('data/coremof/targets_names_cifs.mix.clean.per_mass.csv')
-    grid_dir = "data/coremof_potentials_0.5A_N2"  
-
-    # targets = target_name_dicts['targets']
+    target_name_dicts = pd.read_csv('data/coremof/targets_names_cifs.mof.clean.per_vol.csv')
+    targets = target_name_dicts['targets']
     
-    targets_N2 = target_name_dicts['targets_N2'].values
-    targets_CO2 = target_name_dicts['targets_CO2'].values
-    targets = np.stack([targets_CO2, targets_N2], axis=1)
+    # target_name_dicts = pd.read_csv('data/coremof/targets_names_cifs.mix.clean.per_vol.csv')
+    # targets_N2 = target_name_dicts['targets_N2'].values
+    # targets_CO2 = target_name_dicts['targets_CO2'].values
+    # targets = np.stack([targets_CO2, targets_N2], axis=1)
+    
+    # grid_dir = "/data/datasets/iza_potential_0.5A_N2/" 
+    grid_dir = "/data/datasets/coremof_potentials_0.5A_N2/"  
     
     names = target_name_dicts['names']
+    cifs = target_name_dicts['cifs']
 
     fnames = [str(fname)+".txt" for fname in names]
 
-    ener_binwid = 2      
-    grad_binwid = 25 
-    ener_range = [-30,0] 
-    grad_range = [0,150]  
+    ener_binwid = 3.5     # 2
+    grad_binwid = 10.0    # 25 
+    ener_range = [-50,0] 
+    grad_range = [0,250]  
     
     with mp.Pool(8) as pool:
         ls_hist_list = list(tqdm(pool.imap(_get_2d_hist, 
@@ -215,7 +230,15 @@ if __name__ == "__main__":
     for i in tqdm(range(len(names))):
         hists.append(ls_hist_list[i]['hist'])
 
-    dataset = hist2dDataset(np.array(names), np.array(targets), np.array(hists))
+    # gas_mol_mass = np.array([44.0095, 28.0134], dtype=np.float32)  # CO2, N2 molar masses (g/mol)
+    gas_mol_mass = np.array([28.0134], dtype=np.float32)  # N2 molar mass (g/mol)
+    dataset = hist2dDataset(
+        np.array(names),
+        np.array(targets),
+        np.array(hists),
+        cifs=np.array(cifs),
+        gas_mol_mass=gas_mol_mass,
+    )
     
-    joblib.dump(dataset, "data/iza/2d_hist_dataset.per_mass.pkl")
+    joblib.dump(dataset, "data/coremof/2d_hist_dataset.for_2d.nonorm.pkl")
     
