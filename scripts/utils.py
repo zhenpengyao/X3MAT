@@ -10,6 +10,7 @@ import torch
 from pymatgen.optimization.neighbors import find_points_in_spheres
 from pymatgen.core.lattice import Lattice
 import networkx as nx
+import scipy.ndimage  
 
 def get_evenly_spaced_points(structure: Structure, gap: float) -> list:
     
@@ -412,8 +413,7 @@ def make_graphs_from_sites(
     g.add_nodes_from(range(len(unique_nodes)))
     g.add_edges_from(zip(u_reindexed, v_reindexed))
 
-
-    pesudo_latt = pesudo_latt + np.eye(3) * 1 # TODO
+    pesudo_latt = pesudo_latt + np.eye(3) * 1
     pesudo_structure = Structure(lattice=pesudo_latt, 
                                     species=atom_typs,
                                     coords=local_pos,
@@ -808,4 +808,539 @@ def plot_two_contribution_plotly(
         fig.write_image(save_name)
     else:
         fig.show()
+    
+
+def plot_adsorption_density(
+    frames, 
+    crystal_parameters, 
+    cell_expand_times,
+    name=None, 
+    projection='xy', 
+    gridsize=(200,200), 
+    real_space=False,
+    title=None,
+    show_in_expand=None,  # [nx, ny] to expand the grid in two dimensions
+    scatter=False,  # If True, plot points instead of hexbin
+    scatter_size=2,  # Size of scatter points if scatter is True
+    scatter_alpha=0.5,  # Alpha value for scatter points
+    section=None,        # value in 0~1, if not None, plot section at this value
+    thickness=0.1,       # thickness for section selection
+    save_name=None,      # Optional: custom filename (PNG, SVG, etc.)
+    clean=False,         # If True, remove all ticks/labels/titles
+    vesta=True,
+):
+    if section is not None:
+        assert 0 <= section <= 1, "section must be in [0, 1]"
+    
+    # expanded_cell = cellpar_to_cell(crystal_parameters)
+    expanded_cell = Lattice.from_parameters(*crystal_parameters, vesta=vesta).matrix
+    cell_expand_times = np.array(cell_expand_times)
+    unit_cell = expanded_cell / cell_expand_times[:, None]
+    all_positions = np.vstack([np.vstack(f) for f in frames])
+    inv_expanded = np.linalg.inv(expanded_cell)
+    frac_expanded = all_positions @ inv_expanded
+    frac_unit = (frac_expanded * cell_expand_times) % 1
+
+    proj_dict = {'xy': (0, 1, 2), 'xz': (0, 2, 1), 'yz': (1, 2, 0)}
+    i, j, k = proj_dict[projection]
+
+    # Section filtering
+    if section is not None:
+        diff = np.abs(frac_unit[:, k] - section)
+        mask = np.minimum(diff, 1 - diff) < (thickness / 2)
+        frac_unit = frac_unit[mask]
+        if frac_unit.shape[0] == 0:
+            print("No points found in the specified section and thickness.")
+            return
         
+    if real_space:
+        real_positions = frac_unit @ unit_cell
+        x = real_positions[:, i]
+        y = real_positions[:, j]
+        corners = np.array([
+            [0, 0, 0],
+            [1 if k == 0 else 0 for k in range(3)],
+            [1 if k == 1 else 0 for k in range(3)],
+            [1 if k == 2 else 0 for k in range(3)],
+            [1, 1, 0],
+            [1, 0, 1],
+            [0, 1, 1],
+            [1, 1, 1]
+        ])
+        projected = corners @ unit_cell
+        x_proj = projected[:, i]
+        y_proj = projected[:, j]
+        x_min, x_max = x_proj.min(), x_proj.max()
+        y_min, y_max = y_proj.min(), y_proj.max()
+        xlabel = f"{['x','y','z'][i]} (Å)"
+        ylabel = f"{['x','y','z'][j]} (Å)"
+    else:
+        x = frac_unit[:, i]
+        y = frac_unit[:, j]
+        x_min, x_max = 0, 1
+        y_min, y_max = 0, 1
+        xlabel = f"{['x','y','z'][i]} (fractional)"
+        ylabel = f"{['x','y','z'][j]} (fractional)"
+
+    # Expand the grid if show_in_expand is set
+    if show_in_expand is not None and len(show_in_expand) == 2:
+        nx, ny = show_in_expand
+        x_period = x_max - x_min
+        y_period = y_max - y_min
+        x_list = []
+        y_list = []
+        for ix in range(nx):
+            for iy in range(ny):
+                x_list.append(x + ix * x_period)
+                y_list.append(y + iy * y_period)
+        x = np.concatenate(x_list)
+        y = np.concatenate(y_list)
+        x_min, x_max = x_min, x_min + nx * x_period
+        y_min, y_max = y_min, y_min + ny * y_period
+    
+    plt.figure(figsize=(8, 6))
+    if scatter:
+        plt.scatter(
+            x, y,
+            s=scatter_size,
+            alpha=scatter_alpha,
+            color='blue',
+            edgecolor='none'
+        )
+    else:
+        hb = plt.hexbin(
+            x, y,
+            gridsize=gridsize if isinstance(gridsize, int) else gridsize,
+            extent=(x_min, x_max, y_min, y_max),
+            mincnt=1,
+            linewidths=0,
+            cmap='Blues'
+        )   
+        if not clean:
+            plt.colorbar(hb, label='Density')
+    plt.xlim(x_min, x_max)
+    plt.ylim(y_min, y_max)
+    if not clean:
+        plt.xlabel(xlabel)
+        plt.ylabel(ylabel)
+        if title is None:
+            title = 'Adsorption Density Projection'
+        if name:
+            plt.title(f'{title} ({name})  ({projection.upper()})')
+        else:
+            plt.title(f'{title} ({projection.upper()})')
+    else:
+        plt.xticks([])
+        plt.yticks([])
+        plt.xlabel("")
+        plt.ylabel("")
+        plt.title("")
+        plt.gca().set_xticklabels([])
+        plt.gca().set_yticklabels([])
+    plt.gca().set_aspect('equal')
+    if save_name is not None:
+        plt.savefig(save_name, bbox_inches='tight', dpi=300)
+        plt.close()
+    else:
+        plt.show()
+
+
+def plot_adsorption_density_plotly(
+    frames, 
+    crystal_parameters, 
+    cell_expand_times,
+    name=None, 
+    projection='xy', 
+    gridsize=(200,200), 
+    real_space=False,
+    title=None,
+    sigma=1.0,
+    clean=False,  # If True, remove all ticks/labels/titles
+    save_name=None,  # Optional: custom filename (HTML)
+    show_in_expand=None,  # [nx, ny] to expand the grid in two dimensions
+    section=None,        # value in 0~1, if not None, plot section at this value
+    thickness=0.1,       # thickness for section selection (fractional)
+    color_range=None,    # [min, max] for color scale
+    draw_counts=True,  #if False, plot density instead of counts
+    atom_in_molecule=1, # number of atoms in a molecule, used to calculate molecular density (default 1, for single atom systems like N2 , etc.)
+    colorscale = 'Blues',  # Colormap for the contour plot
+    vesta=True,  # Use VESTA-style lattice parameters
+):
+    assert projection in ['xy', 'xz', 'yz']
+    if section is not None:
+        assert 0 <= section <= 1, "section must be in [0, 1]"
+    # expanded_cell = cellpar_to_cell(crystal_parameters)
+    expanded_cell = Lattice.from_parameters(*crystal_parameters, vesta=vesta).matrix
+    cell_expand_times = np.array(cell_expand_times)
+    unit_cell = expanded_cell / cell_expand_times[:, None]
+    all_positions = np.vstack([np.vstack(f) for f in frames])
+    inv_expanded = np.linalg.inv(expanded_cell)
+    frac_expanded = all_positions @ inv_expanded
+    frac_unit = (frac_expanded * cell_expand_times) % 1
+
+    proj_dict = {'xy': (0, 1, 2), 'xz': (0, 2, 1), 'yz': (1, 2, 0)}
+    i, j, k = proj_dict[projection]
+
+    # Section filtering
+    if section is not None:
+        diff = np.abs(frac_unit[:, k] - section)
+        mask = np.minimum(diff, 1 - diff) < (thickness / 2)
+        frac_unit = frac_unit[mask]
+        if frac_unit.shape[0] == 0:
+            print("No points found in the specified section and thickness.")
+            return
+
+    if real_space:
+        real_positions = frac_unit @ unit_cell
+        x = real_positions[:, i]
+        y = real_positions[:, j]
+        corners = np.array([
+            [0, 0, 0],
+            [1 if m == 0 else 0 for m in range(3)],
+            [1 if m == 1 else 0 for m in range(3)],
+            [1 if m == 2 else 0 for m in range(3)],
+            [1, 1, 0],
+            [1, 0, 1],
+            [0, 1, 1],
+            [1, 1, 1]
+        ])
+        projected = corners @ unit_cell
+        x_proj = projected[:, i]
+        y_proj = projected[:, j]
+        x_min, x_max = x_proj.min(), x_proj.max()
+        y_min, y_max = y_proj.min(), y_proj.max()
+        xlabel = f"{['x','y','z'][i]} (Å)"
+        ylabel = f"{['x','y','z'][j]} (Å)"
+    else:
+        x = frac_unit[:, i]
+        y = frac_unit[:, j]
+        x_min, x_max = 0, 1
+        y_min, y_max = 0, 1
+        xlabel = f"{['x','y','z'][i]} (fractional)"
+        ylabel = f"{['x','y','z'][j]} (fractional)"
+
+    # Compute 2D histogram
+    counts, xedges, yedges = np.histogram2d(
+        x, y,
+        bins=gridsize,
+        range=[[x_min, x_max], [y_min, y_max]]
+    )
+    # Smooth with Gaussian filter
+    counts_smooth = scipy.ndimage.gaussian_filter(counts, sigma=sigma)
+
+    if not draw_counts:
+        # Calculate grid cell area (projected 2D volume)
+        if real_space:
+            grid_area = ((x_max - x_min) / gridsize[0]) * ((y_max - y_min) / gridsize[1])
+        else:
+            # Fractional area, scale by unit cell area in projected plane
+            vec1 = unit_cell[i]
+            vec2 = unit_cell[j]
+            cell_area = np.linalg.norm(np.cross(vec1, vec2))
+            grid_area = cell_area / (gridsize[0] * gridsize[1])
+        n_frames = len(frames)
+
+        # Calculate thickness in angstroms for the selected axis
+        # The thickness is the fractional thickness times the real cell length along the k-th axis
+        real_thickness = np.linalg.norm(unit_cell[k]) * thickness if section is not None else None
+        
+        if section is not None:
+            grid_volume = grid_area * real_thickness
+        else:
+            grid_volume = grid_area * np.linalg.norm(unit_cell[k])  # Full cell height if no section
+
+        counts_smooth = counts_smooth / (grid_volume * n_frames * atom_in_molecule)
+        colorbar_label = 'Density'
+    else:
+        colorbar_label = 'Counts'
+
+    # Prepare grid for plotly
+    x_centers = 0.5 * (xedges[:-1] + xedges[1:])
+    y_centers = 0.5 * (yedges[:-1] + yedges[1:])
+
+    # Expand the grid if show_in_expand is set
+    if show_in_expand is not None and len(show_in_expand) == 2:
+        nx, ny = show_in_expand
+        counts_smooth = np.tile(counts_smooth, (nx, ny))
+        x_period = x_max - x_min
+        y_period = y_max - y_min
+        x_centers = np.concatenate([x_centers + i * x_period for i in range(nx)])
+        y_centers = np.concatenate([y_centers + j * y_period for j in range(ny)])
+        x_min, x_max = x_centers[0], x_centers[-1]
+        y_min, y_max = y_centers[0], y_centers[-1]
+
+    contour_kwargs = dict(
+        z=counts_smooth.T,
+        x=x_centers,
+        y=y_centers,
+        colorscale=colorscale,
+        colorbar=dict(title=colorbar_label) if not clean else None,
+        contours_coloring='heatmap',
+        showscale=not clean,
+    )
+    if color_range is not None:
+        contour_kwargs['zmin'] = color_range[0]
+        contour_kwargs['zmax'] = color_range[1]
+
+    fig = go.Figure(
+        data=go.Contour(**contour_kwargs)
+    )
+
+    if not clean:
+        section_str = f" section={section:.2f}" if section is not None else ""
+        fig.update_layout(
+            title=(f"{title or 'Adsorption Density Projection'}"
+                   + (f" ({name})" if name else "")
+                   + f" ({projection.upper()}){section_str}"),
+            xaxis_title=xlabel,
+            yaxis_title=ylabel,
+            xaxis=dict(range=[x_min, x_max], scaleanchor="y", scaleratio=1),
+            yaxis=dict(range=[y_min, y_max]),
+            width=700, height=600,
+        )
+    else:
+        fig.update_layout(
+            xaxis=dict(showticklabels=False, showgrid=False, zeroline=False, visible=False, range=[x_min, x_max]),
+            yaxis=dict(showticklabels=False, showgrid=False, zeroline=False, visible=False, range=[y_min, y_max]),
+            margin=dict(l=0, r=0, t=0, b=0),
+            width=700, height=600,
+            coloraxis_showscale=False,
+        )
+        fig.update_traces(colorbar=None)
+
+    if save_name is not None:
+        fig.write_image(save_name)
+    else:
+        fig.show()
+
+
+def plot_two_frame_density_plotly(
+    frames_1, 
+    frames_2,
+    crystal_parameters, 
+    cell_expand_times,
+    alphas=[0.5, 0.5],
+    name=None, 
+    projection='xy', 
+    gridsize=(200,200), 
+    real_space=False,
+    title=None,
+    sigma=1.0,
+    clean=False,  # If True, remove all ticks/labels/titles
+    save_name=None,  # Optional: custom filename (HTML)
+    show_in_expand=None,  # [nx, ny] to expand the grid in two dimensions
+    section=None,        # value in 0~1, if not None, plot section at this value
+    thickness=0.1,       # thickness for section selection
+    color_range_1=None,  # [min, max] for color scale of first frame
+    color_range_2=None,  # [min, max] for color scale of second frame
+    draw_counts=True,    # if False, plot density instead of counts
+    atom_in_molecule=[1, 1],
+    colorscales=['Blues', 'Greens'],
+    seletivity=False,  
+    seletivity_critical=None,
+    vesta=True,  # Use VESTA-style lattice parameters
+    ignore_zero_frame2=True,
+    seletivity_upper_limit=None,  # If set, limit the selectivity to this value
+):
+
+    import scipy.ndimage
+
+    assert projection in ['xy', 'xz', 'yz']
+    assert len(alphas) == 2, "alphas must be a list of two values"
+
+    # expanded_cell = cellpar_to_cell(crystal_parameters)
+    expanded_cell = Lattice.from_parameters(*crystal_parameters, vesta=vesta).matrix
+    cell_expand_times = np.array(cell_expand_times)
+    unit_cell = expanded_cell / cell_expand_times[:, None]
+    proj_dict = {'xy': (0, 1, 2), 'xz': (0, 2, 1), 'yz': (1, 2, 0)}
+    i, j, k = proj_dict[projection]
+
+    densities = []
+    x_centers_list = []
+    y_centers_list = []
+    x_min, x_max, y_min, y_max = None, None, None, None
+    
+    for fi, frame_set in enumerate([frames_1, frames_2]):
+        all_positions = np.vstack([np.vstack(f) for f in frame_set])
+        inv_expanded = np.linalg.inv(expanded_cell)
+        frac_expanded = all_positions @ inv_expanded
+        frac_unit = (frac_expanded * cell_expand_times) % 1
+
+        # Section filtering
+        if section is not None:
+            diff = np.abs(frac_unit[:, k] - section)
+            mask = np.minimum(diff, 1 - diff) < (thickness / 2)
+            frac_unit = frac_unit[mask]
+            if frac_unit.shape[0] == 0:
+                densities.append(None)
+                x_centers_list.append(None)
+                y_centers_list.append(None)
+                continue
+
+        if real_space:
+            real_positions = frac_unit @ unit_cell
+            x = real_positions[:, i]
+            y = real_positions[:, j]
+            corners = np.array([
+                [0, 0, 0],
+                [1 if m == 0 else 0 for m in range(3)],
+                [1 if m == 1 else 0 for m in range(3)],
+                [1 if m == 2 else 0 for m in range(3)],
+                [1, 1, 0],
+                [1, 0, 1],
+                [0, 1, 1],
+                [1, 1, 1]
+            ])
+            projected = corners @ unit_cell
+            x_proj = projected[:, i]
+            y_proj = projected[:, j]
+            x_min_f, x_max_f = x_proj.min(), x_proj.max()
+            y_min_f, y_max_f = y_proj.min(), y_proj.max()
+            xlabel = f"{['x','y','z'][i]} (Å)"
+            ylabel = f"{['x','y','z'][j]} (Å)"
+        else:
+            x = frac_unit[:, i]
+            y = frac_unit[:, j]
+            x_min_f, x_max_f = 0, 1
+            y_min_f, y_max_f = 0, 1
+            xlabel = f"{['x','y','z'][i]} (fractional)"
+            ylabel = f"{['x','y','z'][j]} (fractional)"
+
+        if x_min is None:
+            x_min, x_max = x_min_f, x_max_f
+            y_min, y_max = y_min_f, y_max_f
+
+        # Compute 2D histogram
+        counts, xedges, yedges = np.histogram2d(
+            x, y,
+            bins=gridsize,
+            range=[[x_min, x_max], [y_min, y_max]]
+        )
+        # Smooth with Gaussian filter
+        counts_smooth = scipy.ndimage.gaussian_filter(counts, sigma=sigma)
+
+        # If draw_counts is False, convert to density
+        if not draw_counts:
+            if real_space:
+                grid_area = ((x_max - x_min) / gridsize[0]) * ((y_max - y_min) / gridsize[1])
+            else:
+                vec1 = unit_cell[i]
+                vec2 = unit_cell[j]
+                cell_area = np.linalg.norm(np.cross(vec1, vec2))
+                grid_area = cell_area / (gridsize[0] * gridsize[1])
+            n_frames = len(frame_set)
+
+            # Calculate thickness in angstroms for the selected axis
+            real_thickness = np.linalg.norm(unit_cell[k]) * thickness if section is not None else None
+
+            if section is not None:
+                grid_volume = grid_area * real_thickness
+            else:
+                grid_volume = grid_area * np.linalg.norm(unit_cell[k])
+
+            counts_smooth = counts_smooth / (grid_volume * n_frames * atom_in_molecule[fi])
+        densities.append(counts_smooth)
+        x_centers = 0.5 * (xedges[:-1] + xedges[1:])
+        y_centers = 0.5 * (yedges[:-1] + yedges[1:])
+        x_centers_list.append(x_centers)
+        y_centers_list.append(y_centers)
+
+    # Expand the grid if show_in_expand is not None
+    if show_in_expand is not None and len(show_in_expand) == 2:
+        nx, ny = show_in_expand
+        for idx in range(2):
+            densities[idx] = np.tile(densities[idx], (nx, ny))
+            x_period = x_max - x_min
+            y_period = y_max - y_min
+            x_centers_list[idx] = np.concatenate([x_centers_list[idx] + i * x_period for i in range(nx)])
+            y_centers_list[idx] = np.concatenate([y_centers_list[idx] + j * y_period for j in range(ny)])
+        x_min, x_max = x_centers_list[0][0], x_centers_list[0][-1]
+        y_min, y_max = y_centers_list[0][0], y_centers_list[0][-1]
+
+    fig = go.Figure()
+    colormaps = colorscales
+    color_ranges = [color_range_1, color_range_2]
+
+    if seletivity:
+        arr1 = densities[0]
+        arr2 = densities[1]
+        
+        selectivity_grid = np.zeros_like(arr1)
+        
+        if ignore_zero_frame2:
+            mask = (arr2 > 0)
+            selectivity_grid[mask] = arr1[mask] / (arr2[mask] + 1e-12)
+            selectivity_grid[~mask] = 0
+        else:
+            selectivity_grid = arr1 / (arr2 + 1e-12)
+            
+        if seletivity_upper_limit is not None:
+            selectivity_grid = np.clip(selectivity_grid, 0, seletivity_upper_limit)
+            
+        if seletivity_critical is not None:
+            mask_2 = arr1 < seletivity_critical
+            selectivity_grid[mask_2] = 0
+
+        contour_kwargs = dict(
+            z=selectivity_grid.T,
+            x=x_centers_list[0],
+            y=y_centers_list[0],
+            colorscale=colormaps[0],
+            opacity=alphas[0],
+            colorbar=dict(title='Selectivity') if not clean else None,
+            contours_coloring='heatmap',
+            showscale=not clean,
+            name="Selectivity"
+        )
+        
+        if color_ranges[0] is not None:
+            contour_kwargs['zmin'] = color_ranges[0][0]
+            contour_kwargs['zmax'] = color_ranges[0][1]
+            
+        fig.add_trace(go.Contour(**contour_kwargs))
+    else:
+        for idx in range(2):
+            if densities[idx] is None:
+                continue
+            contour_kwargs = dict(
+                z=densities[idx].T,
+                x=x_centers_list[idx],
+                y=y_centers_list[idx],
+                colorscale=colormaps[idx],
+                opacity=alphas[idx],
+                colorbar=dict(title='Density') if (not clean and idx == 0) else None,
+                contours_coloring='heatmap',
+                showscale=(not clean and idx == 0),
+                name=f"Frame {idx+1}"
+            )
+            if color_ranges[idx] is not None:
+                contour_kwargs['zmin'] = color_ranges[idx][0]
+                contour_kwargs['zmax'] = color_ranges[idx][1]
+            fig.add_trace(go.Contour(**contour_kwargs))
+
+    if not clean:
+        section_str = f" section={section:.2f}" if section is not None else ""
+        fig.update_layout(
+            title=(f"{title or ('Selectivity' if seletivity else 'Two Frame Density Projection')}"
+                   + (f" ({name})" if name else "")
+                   + f" ({projection.upper()}){section_str}"),
+            xaxis_title=xlabel,
+            yaxis_title=ylabel,
+            xaxis=dict(range=[x_min, x_max], scaleanchor="y", scaleratio=1),
+            yaxis=dict(range=[y_min, y_max]),
+            width=700, height=600,
+        )
+    else:
+        fig.update_layout(
+            xaxis=dict(showticklabels=False, showgrid=False, zeroline=False, visible=False, range=[x_min, x_max]),
+            yaxis=dict(showticklabels=False, showgrid=False, zeroline=False, visible=False, range=[y_min, y_max]),
+            margin=dict(l=0, r=0, t=0, b=0),
+            width=700, height=600,
+            coloraxis_showscale=False,
+        )
+        fig.update_traces(colorbar=None)
+
+    if save_name is not None:
+        fig.write_image(save_name)
+    else:
+        fig.show()

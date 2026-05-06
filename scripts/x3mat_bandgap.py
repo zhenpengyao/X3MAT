@@ -12,14 +12,12 @@ from accelerate.utils import tqdm
 import torch
 from torch import nn
 from torch.utils.data import random_split
-from torch_geometric.data import Dataset, Data
+from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
 from utils import find_neighbor_atoms, get_element_onehot, get_rattle_points, shrink_structure
 
 import wandb
 from data import MOFDataset
-import random
-
 import joblib
 
 torch.use_deterministic_algorithms(True, warn_only=True)
@@ -31,9 +29,9 @@ accelerator = Accelerator()
 
 dataset = joblib.load("datasets/dataset_qmof_onehot_r8s4.all.shrink.pkl")
 
-# Prepare structures from CIF for faster warmup (if method exists)
-WARMUP_EPOCHS = 100 # 0 for test
-if WARMUP_EPOCHS > 0 and hasattr(dataset, 'prepare_structures'):
+# Prepare structures from CIF for faster rewrite (if method exists)
+REWRITE_EPOCHS = 100 # 0 for test
+if REWRITE_EPOCHS > 0 and hasattr(dataset, 'prepare_structures'):
     dataset.prepare_structures()
 
 element_list = dataset.element_lists
@@ -45,8 +43,6 @@ inp_features_len = len(element_list)
 DEFAULT_RATTLE_GAP = 4.0
 
 RATTLE_RADIUS = float(getattr(dataset, "radius", 8.0))
-_gap_attr = getattr(dataset, "gap", None) or getattr(dataset, "step_size", None)
-RATTLE_GAP = float(_gap_attr) if _gap_attr is not None else DEFAULT_RATTLE_GAP
 
 
 def _structure_from_cif(cif_text: str) -> Structure:
@@ -54,7 +50,7 @@ def _structure_from_cif(cif_text: str) -> Structure:
     return shrink_structure(structure)
 
 def _build_rattle_data_from_structure(structure: Structure, target, name=None, cif_text=None):
-    """Build rattle data directly from a pre-shrunk Structure (faster warmup)."""
+    """Build rattle data directly from a pre-shrunk Structure (faster rewrite)."""
     points = get_rattle_points(structure, DEFAULT_RATTLE_GAP, amplitude=RATTLE_RADIUS)
     neighbors_coords, neighbors_elements = find_neighbor_atoms(
         structure, points, RATTLE_RADIUS
@@ -163,7 +159,7 @@ def _build_rattle_data(cif_text, target, name=None):
     return data
 
 def _maybe_rattle_batch(data, dataset=None):
-    # Prefer pre-parsed structure for faster warmup (lookup by name)
+    # Prefer pre-parsed structure for faster rewrite (lookup by name)
     name = getattr(data, "name", None)
     if name is not None:
         # Handle DataLoader collate wrapping name in list
@@ -193,9 +189,7 @@ root_dir = "checkpoints/equifromerv2_qmof_r8s4_all/fearless-cherry-25"
 
 model_kwargs = json.loads(open(os.path.join(root_dir, "config.json")).read())
 
-
-seed = 123
-torch.manual_seed(1234)
+seed = 123 # The seed change for 3 times train/val split
 
 model = EquiformerV2_OC20(**model_kwargs)
 
@@ -211,8 +205,9 @@ test_size = int(0.15 * len(dataset))
 val_size = int(0.15 * len(dataset))
 train_size = len(dataset) - val_size - test_size
 
-generator_test = torch.Generator().manual_seed(1234) # FIX SEED
-trainval_data, test_dataset = random_split( # FIX
+torch.manual_seed(1234)
+generator_test = torch.Generator().manual_seed(1234) 
+trainval_data, test_dataset = random_split( # FIX SEED 1234 for 
     dataset,
     [train_size+val_size, test_size],
     generator=generator_test,
@@ -225,6 +220,7 @@ train_dataset, val_dataset = random_split(
     generator=generator_trainval,
 )
 
+# manually devide a subset of train_dataset for optimization test
 # train_size = 5000
 # unused_train_size =  len(trainval_data) - 5000
 # val_size = unused_train_size
@@ -232,25 +228,6 @@ train_dataset, val_dataset = random_split(
 #     trainval_data, [train_size, unused_train_size]
 # )
 
-# Calculate min and max values for target normalization
-all_targets = []
-for idx in train_dataset.indices:  # Only normalize based on training data
-    data = train_dataset.dataset[idx]
-    all_targets.append(data.y.item())
-
-y_min = min(all_targets)
-y_max = max(all_targets)
-
-print(y_min, y_max)
-
-# Create normalization and denormalization functions
-def normalize_target(y):
-    return (y - y_min) / (y_max - y_min)
-
-def denormalize_target(y_norm):
-    return y_norm * (y_max - y_min) + y_min
-
-    
 train_loader = DataLoader(
     train_dataset, batch_size=1, shuffle=True, num_workers=0, pin_memory=False
 )
@@ -307,7 +284,7 @@ for epoch in range(0, num_epochs):
     test_mae_tot = 0.0
     val_mae_tot = 0.0
     model.train()
-    regenerate = epoch < WARMUP_EPOCHS
+    regenerate = epoch < REWRITE_EPOCHS
     for step, data in enumerate(tqdm(train_loader)):
         if regenerate:
             data = _maybe_rattle_batch(data)
@@ -318,10 +295,8 @@ for epoch in range(0, num_epochs):
         data.natoms = batch_lens
         
         site_len = data.structure_sites_length
-        total_batch = data.batch[-1] + 1
         data.atomic_numbers = torch.argmax(data.x, dim=1)
 
-        # y = normalize_target(data.y)
         y = data.y
         
         yml_tensor = model(data)
@@ -334,9 +309,6 @@ for epoch in range(0, num_epochs):
         # loss.backward()
         accelerator.backward(loss)
 
-        # if step % 128 == 0:
-        #     max_norm = 1.0
-        #     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
         optim.step()
         optim.zero_grad()
     
@@ -350,7 +322,6 @@ for epoch in range(0, num_epochs):
             data.natoms = batch_lens
             
             site_len = data.structure_sites_length
-            total_batch = data.batch[-1] + 1
             data.atomic_numbers = torch.argmax(data.x, dim=1)
 
             y = data.y
@@ -358,8 +329,6 @@ for epoch in range(0, num_epochs):
 
             # since I set the site with atoms amount < 3 to 0, the true site number should be recalculated
             y_ml = torch.sum(yml_tensor) / site_len
-
-            # y_ml = denormalize_target(y_ml)
 
             err = criterion(y_ml, y[0])
 
@@ -422,7 +391,6 @@ with torch.no_grad():
         data.natoms = batch_lens
         
         site_len = data.structure_sites_length
-        total_batch = data.batch[-1] + 1
         data.atomic_numbers = torch.argmax(data.x, dim=1)
 
         y = data.y
@@ -430,8 +398,6 @@ with torch.no_grad():
 
         # since I set the site with atoms amount < 3 to 0, the true site number should be recalculated
         y_ml = torch.sum(yml_tensor) / site_len
-
-        # y_ml = denormalize_target(y_ml)
         
         err = criterion(y_ml, y[0])
 

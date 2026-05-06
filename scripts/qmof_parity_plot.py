@@ -1,5 +1,7 @@
 import os
 import json
+
+
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 os.environ["PYTHONHASHSEED"] = "42"
 
@@ -12,6 +14,7 @@ from torch import nn
 from torch.utils.data import random_split
 from torch_geometric.data import Dataset, Data
 from torch_geometric.loader import DataLoader
+import wandb
 from data import MOFDataset
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
@@ -29,6 +32,7 @@ torch.backends.cudnn.benchmark = False
 
 from accelerate import Accelerator
 accelerator = Accelerator()
+
 
 def inference_contribution(model, data_list, device, inference_batch=96):
 
@@ -48,24 +52,30 @@ def inference_contribution(model, data_list, device, inference_batch=96):
     
     return pred_adp_flat
 
-qmof_data = pd.read_csv("data/qmof/targets_names_cifs.all.csv")
+qmof_data = pd.read_csv("data/qmof/targets_names_cifs_qmof.all.csv")
 qmof_names = qmof_data["names"].values
 
-dataset = joblib.load("data/qmof/dataset_qmof_onehot_r8s45.all.shrink.pkl")
+dataset = joblib.load("data/qmof/dataset_qmof_onehot_r8s4.all.shrink.pkl")
 element_list = dataset.element_lists
 print("Number of elements:", len(element_list))
 inp_features_len = len(element_list)
 
-root_dir = "checkpoints/qmof_r8s5/rooster-11"
+root_dir = "checkpoints/qmof"
+lr = 2e-4
 model_kwargs = json.load(open(os.path.join(root_dir, "config.json"), "r"))
+
+seed = 123
+torch.manual_seed(1234)
 
 model = EquiformerV2_OC20(**model_kwargs)
 
+# device = "cuda:0"
 device = accelerator.device
 
 model.to(device)
 
-seed = 1234
+optim = torch.optim.Adam(model.parameters(), lr=lr)
+optim.zero_grad()
 
 test_size = int(0.15 * len(dataset))
 val_size = int(0.15 * len(dataset))
@@ -96,6 +106,7 @@ accelerator.load_state(os.path.join(root_dir))
 
 y_pred = []
 y_true = []
+model.eval()               
 for i, data in enumerate(test_loader):
     cif_name = data.name[0]
 
@@ -106,9 +117,9 @@ for i, data in enumerate(test_loader):
     structure = shrink_structure(structure)
 
     data_list, center_list, site_len = build_data_list_in_frac(
-        structure, 1.0, element_list, radius=8, return_site_length=True
+        structure, 2.0, element_list, radius=8, return_site_length=True
     )
-    pred_adp_flat = inference_contribution(model, data_list, device, inference_batch=8)
+    pred_adp_flat = inference_contribution(model, data_list, device, inference_batch=86)
     pred_adp = np.sum(pred_adp_flat) / site_len
     y_pred.append(pred_adp)
     y_true.append(data.y.item())
@@ -120,20 +131,26 @@ y_pred = np.array(y_pred)
 print(y_true.shape)
 print(y_pred.shape)
 
+
 y_true_ = y_true
 y_pred_ = y_pred 
 
 y_pred_ = np.where(y_pred_ < 0, 0, y_pred_)
 
+
+# Assuming y_true_ and y_pred_ are already defined
+# MAE = 0.268
 MAE = mean_absolute_error(y_true_, y_pred_)
 R2 = r2_score(y_true_, y_pred_)
 RMSE = root_mean_squared_error(y_true_, y_pred_)
+
 MAPE = mean_absolute_percentage_error(y_true_, y_pred_)
 
-print("QMof test set results:")
-print(MAE, R2, RMSE, MAPE)
-
+print(R2,RMSE,MAPE)
 print("y_true max", np.max(y_true_))
+
+
+fig, ax = plt.subplots(1, 2, figsize=(13, 6))
 
 n2_limit = max(y_pred_)
 mask_n2 = (y_pred_ <= n2_limit) & (y_true_ <= n2_limit) 
@@ -143,12 +160,51 @@ y_pred_N2 = y_pred_[mask_n2]
 
 extent = [0, n2_limit, 0, n2_limit]
 
-plt.figure(figsize=(6.5, 6))
+hb1 = ax[0].hexbin(y_true_N2, y_pred_N2, gridsize=30, cmap='Blues', alpha=0.8, bins='log', extent=extent)
+ax[0].set_xlabel('y_true')
+ax[0].set_ylabel('y_pred')
+ax[0].set_title('Hexbin y_true vs y_pred')
+ax[0].set_xlim(0, n2_limit)
+ax[0].set_ylim(0, n2_limit)
+ax[0].plot([0, n2_limit], [0, n2_limit], 'k--', lw=2)
+ax[0].text(0.95, 0.05, f'R² = {R2:.3f}\nMAE = {MAE:.3f}\nRMSE = {RMSE:.3f}',
+           transform=ax[0].transAxes, ha='right', va='bottom',
+           bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+
+
+ax[1].scatter(y_true_, y_pred_, alpha=0.8)
+ax[1].set_xlabel('y_true')
+ax[1].set_ylabel('y_pred')
+ax[1].set_title('Scatter y_true vs y_pred')
+# ax[1].set_xlim(0, n2_limit)
+# ax[1].set_ylim(0, n2_limit)
+ax[1].plot([0, n2_limit], [0, n2_limit], 'k--', lw=2)
+ax[1].text(0.95, 0.05, f'R² = {R2:.3f}\nMAE = {MAE:.3f}\nRMSE = {RMSE:.3f}',
+           transform=ax[1].transAxes, ha='right', va='bottom',
+           bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+
+plt.tight_layout()
+plt.savefig('./figures/qmof_y_true_vs_y_pred.png')
+plt.close()
+
+plt.figure(figsize=(6, 6))
 hb1 = plt.hexbin(y_true_N2, y_pred_N2, gridsize=30, cmap='Blues', alpha=0.8, bins='log', extent=extent)
+
+# 边框线加粗
+ax = plt.gca()
+for spine in ax.spines.values():
+    spine.set_linewidth(1.8)
+
+# ticks 加长、稍微加粗
+ax.tick_params(width=1.8, length=6)
+
 
 plt.xlim(0, n2_limit)
 plt.ylim(0, n2_limit)
-plt.plot([0, n2_limit], [0, n2_limit], 'k--', lw=2)
+plt.plot([0, n2_limit], [0, n2_limit],  color="black", linestyle="-", linewidth=1.5)
 plt.tight_layout()
 plt.savefig('./figures/qmof_y_true_vs_y_pred.svg')
 plt.close()
+
+
+    

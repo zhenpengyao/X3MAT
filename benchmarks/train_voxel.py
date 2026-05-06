@@ -64,7 +64,7 @@ VAL_RATIO = 0.15
 TEST_RATIO = 0.15
 
 # Seed for reproducibility (matching x3mat_pl.py)
-SEED = 1234
+SEED = 42
 random.seed(SEED)
 np.random.seed(SEED)
 torch.manual_seed(SEED)

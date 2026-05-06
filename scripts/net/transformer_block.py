@@ -326,6 +326,13 @@ class SO2EquivariantGraphAttention(torch.nn.Module):
         alpha = alpha.reshape(alpha.shape[0], 1, self.num_heads, 1)
         if self.alpha_dropout is not None:
             alpha = self.alpha_dropout(alpha)
+
+        # # Attention weights * non-linear messages
+        # attn = x_message.embedding
+        # attn = attn.reshape(attn.shape[0], attn.shape[1], self.num_heads, self.attn_value_channels)
+        # attn = attn * alpha
+        # attn = attn.reshape(attn.shape[0], attn.shape[1], self.num_heads * self.attn_value_channels)
+        # x_message.embedding = attn
         
         # Attention weights * non-linear messages
         attn = x_message.embedding
@@ -336,7 +343,7 @@ class SO2EquivariantGraphAttention(torch.nn.Module):
         if self.envelope is not None and edge_distance_raw is not None:
             dist_scaled = edge_distance_raw / self.env_cutoff
             env = self.envelope(dist_scaled).view(-1, 1, 1, 1)
-            weight = self.lambda_mix[0] * env + (1 - self.lambda_mix[0]) * alpha
+            weight = self.lambda_mix[0] * env + (2 - self.lambda_mix[0]) * alpha
             attn = attn * weight
         else:
             attn = attn * alpha
@@ -374,6 +381,9 @@ class FeedForwardNetwork(torch.nn.Module):
         use_gate_act (bool):        If `True`, use gate activation. Otherwise, use S2 activation
         use_grid_mlp (bool):        If `True`, use projecting to grids and performing MLPs. 
         use_sep_s2_act (bool):      If `True`, use separable grid MLP when `use_grid_mlp` is True.
+        direct_ffn (bool):          If `True`, use direct grid-level FFN without SO3_Linear wrapping.
+                                    This reduces parameters by operating directly on grid features (C->H->H->C).
+                                    Useful for tasks where grid-level operations are sufficient.
     """
 
     def __init__(
@@ -387,7 +397,8 @@ class FeedForwardNetwork(torch.nn.Module):
         activation='scaled_silu', 
         use_gate_act=False, 
         use_grid_mlp=False, 
-        use_sep_s2_act=True
+        use_sep_s2_act=True,
+        direct_ffn=False,
     ):
         super(FeedForwardNetwork, self).__init__()
         self.sphere_channels = sphere_channels
@@ -401,41 +412,73 @@ class FeedForwardNetwork(torch.nn.Module):
         self.use_gate_act = use_gate_act
         self.use_grid_mlp = use_grid_mlp
         self.use_sep_s2_act = use_sep_s2_act
+        self.direct_ffn = direct_ffn
 
         self.max_lmax = max(self.lmax_list)
         
-        self.so3_linear_1 = SO3_LinearV2(self.sphere_channels_all, self.hidden_channels, lmax=self.max_lmax)
-        if self.use_grid_mlp:
-            if self.use_sep_s2_act:
-                self.scalar_mlp = nn.Sequential(
-                    nn.Linear(self.sphere_channels_all, self.hidden_channels, bias=True), 
+        # Direct grid FFN: directly project to grid, apply MLP, project back
+        # No SO3_Linear wrapping - more parameter-efficient for some tasks
+        if self.direct_ffn:
+            # Direct grid FFN requires output_channels == sphere_channels_all (matches equiformer_v2_adj use_uma_grid_mlp)
+            assert self.output_channels == self.sphere_channels_all, \
+                f"direct_ffn=True requires output_channels ({self.output_channels}) == sphere_channels_all ({self.sphere_channels_all})"
+            
+            # Grid-level MLP: C -> H -> H -> C (no SO3_Linear)
+            self.grid_mlp = nn.Sequential(
+                nn.Linear(self.sphere_channels_all, self.hidden_channels, bias=False),
+                nn.SiLU(),
+                nn.Linear(self.hidden_channels, self.hidden_channels, bias=False),
+                nn.SiLU(),
+                nn.Linear(self.hidden_channels, self.sphere_channels_all, bias=False),
+            )
+            # No so3_linear for direct mode
+            self.so3_linear_1 = None
+            self.so3_linear_2 = None
+        else:
+            # Standard EqV2 behavior with SO3_Linear wrapping
+            self.so3_linear_1 = SO3_LinearV2(self.sphere_channels_all, self.hidden_channels, lmax=self.max_lmax)
+            if self.use_grid_mlp:
+                if self.use_sep_s2_act:
+                    self.scalar_mlp = nn.Sequential(
+                        nn.Linear(self.sphere_channels_all, self.hidden_channels, bias=True), 
+                        nn.SiLU(), 
+                    )
+                else:
+                    self.scalar_mlp = None
+                self.grid_mlp = nn.Sequential(
+                    nn.Linear(self.hidden_channels, self.hidden_channels, bias=False), 
                     nn.SiLU(), 
+                    nn.Linear(self.hidden_channels, self.hidden_channels, bias=False),
+                    nn.SiLU(), 
+                    nn.Linear(self.hidden_channels, self.hidden_channels, bias=False)
                 )
             else:
-                self.scalar_mlp = None
-            self.grid_mlp = nn.Sequential(
-                nn.Linear(self.hidden_channels, self.hidden_channels, bias=False), 
-                nn.SiLU(), 
-                nn.Linear(self.hidden_channels, self.hidden_channels, bias=False),
-                nn.SiLU(), 
-                nn.Linear(self.hidden_channels, self.hidden_channels, bias=False)
-            )
-        else:
-            if self.use_gate_act:
-                self.gating_linear = torch.nn.Linear(self.sphere_channels_all, self.max_lmax * self.hidden_channels)
-                self.gate_act = GateActivation(self.max_lmax, self.max_lmax, self.hidden_channels)
-            else:
-                if self.use_sep_s2_act:
-                    self.gating_linear = torch.nn.Linear(self.sphere_channels_all, self.hidden_channels)
-                    self.s2_act = SeparableS2Activation(self.max_lmax, self.max_lmax)
+                if self.use_gate_act:
+                    self.gating_linear = torch.nn.Linear(self.sphere_channels_all, self.max_lmax * self.hidden_channels)
+                    self.gate_act = GateActivation(self.max_lmax, self.max_lmax, self.hidden_channels)
                 else:
-                    self.gating_linear = None
-                    self.s2_act = S2Activation(self.max_lmax, self.max_lmax)
-        self.so3_linear_2 = SO3_LinearV2(self.hidden_channels, self.output_channels, lmax=self.max_lmax)
+                    if self.use_sep_s2_act:
+                        self.gating_linear = torch.nn.Linear(self.sphere_channels_all, self.hidden_channels)
+                        self.s2_act = SeparableS2Activation(self.max_lmax, self.max_lmax)
+                    else:
+                        self.gating_linear = None
+                        self.s2_act = S2Activation(self.max_lmax, self.max_lmax)
+            self.so3_linear_2 = SO3_LinearV2(self.hidden_channels, self.output_channels, lmax=self.max_lmax)
         
     
     def forward(self, input_embedding):
+        
+        # Direct grid FFN: directly project to grid without SO3_Linear
+        if self.direct_ffn:
+            # Project to grid
+            input_embedding_grid = input_embedding.to_grid(self.SO3_grid, lmax=self.max_lmax)
+            # Perform point-wise operations (C -> H -> H -> C)
+            input_embedding_grid = self.grid_mlp(input_embedding_grid)
+            # Project back to spherical harmonic coefficients
+            input_embedding._from_grid(input_embedding_grid, self.SO3_grid, lmax=self.max_lmax)
+            return input_embedding
 
+        # Standard EqV2 behavior below
         gating_scalars = None
         if self.use_grid_mlp:
             if self.use_sep_s2_act:
@@ -505,12 +548,15 @@ class TransBlockV2(torch.nn.Module):
         use_gate_act (bool):        If `True`, use gate activation. Otherwise, use S2 activation
         use_grid_mlp (bool):        If `True`, use projecting to grids and performing MLPs for FFN.
         use_sep_s2_act (bool):      If `True`, use separable S2 activation when `use_gate_act` is False.
+        direct_ffn (bool):          If `True`, use direct grid-level FFN without SO3_Linear wrapping.
 
         norm_type (str):            Type of normalization layer (['layer_norm', 'layer_norm_sh'])
 
         alpha_drop (float):         Dropout rate for attention weights
         drop_path_rate (float):     Drop path rate
         proj_drop (float):          Dropout rate for outputs of attention and FFN
+        
+        envelope_cutoff (float):    Cutoff for polynomial envelope in attention. None to disable.
     """
 
     def __init__(
@@ -542,13 +588,14 @@ class TransBlockV2(torch.nn.Module):
         use_gate_act=False, 
         use_grid_mlp=False,
         use_sep_s2_act=True,
+        direct_ffn=False,
 
         norm_type='rms_norm_sh',
 
         alpha_drop=0.0, 
         drop_path_rate=0.0, 
         proj_drop=0.0,
-        env_cutoff=None,
+        envelope_cutoff=None,
     ):
         super(TransBlockV2, self).__init__()
 
@@ -577,7 +624,7 @@ class TransBlockV2(torch.nn.Module):
             use_gate_act=use_gate_act,
             use_sep_s2_act=use_sep_s2_act,
             alpha_drop=alpha_drop,
-            env_cutoff=env_cutoff,
+            env_cutoff=envelope_cutoff,
         )
 
         self.drop_path = GraphDropPath(drop_path_rate) if drop_path_rate > 0. else None
@@ -595,7 +642,8 @@ class TransBlockV2(torch.nn.Module):
             activation=ffn_activation,
             use_gate_act=use_gate_act,
             use_grid_mlp=use_grid_mlp,
-            use_sep_s2_act=use_sep_s2_act
+            use_sep_s2_act=use_sep_s2_act,
+            direct_ffn=direct_ffn,
         )
 
         if sphere_channels != output_channels:
@@ -611,13 +659,22 @@ class TransBlockV2(torch.nn.Module):
         edge_distance,
         edge_index,
         batch,           # for GraphDropPath
-        edge_distance_raw
+        edge_distance_raw,
+        sys_node_embedding=None,  # UMA-style global features (num_nodes, sphere_channels)
     ):
 
         output_embedding = x
         
         x_res = output_embedding.embedding
         output_embedding.embedding = self.norm_1(output_embedding.embedding)
+
+        # UMA-style: inject global features into L=0 after norm, before attention
+        # Ref: escn_md_block.py line 381-382
+        if sys_node_embedding is not None:
+            output_embedding.embedding[:, 0, :] = (
+                output_embedding.embedding[:, 0, :] + sys_node_embedding
+            )
+
         output_embedding = self.ga(output_embedding, 
             atomic_numbers,
             edge_distance,

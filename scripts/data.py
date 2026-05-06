@@ -225,13 +225,6 @@ class MOFDataset(Dataset):
             self.element_lists = element_lists
         self.device = 'cpu'
 
-    def data_shuffle(self):
-        shuffled_indices = torch.randperm(len(self.data), device=self.device)
-        self.data = [self.data[i] for i in shuffled_indices]
-        if self.names is not None:
-            self.names = [self.names[i] for i in shuffled_indices]
-        if self._structures_cache is not None:
-            self._structures_cache = [self._structures_cache[i] for i in shuffled_indices]
 
     def check_invaild(self):
         for i, batch in enumerate(tqdm(self.data)):
@@ -251,11 +244,6 @@ class MOFDataset(Dataset):
                 print(f"pos_invalid: {pos_invalid.sum()}")
                 # print(f"len_invalid: {len_invalid.sum()}")
                 print()
-
-    def make_cuda(self):
-        for i, batch in enumerate(self.data):
-            self.data[i] = batch.to("cuda")
-        self.device = 'cuda'
 
     def __len__(self):
         return len(self.data)

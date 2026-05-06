@@ -89,27 +89,27 @@ class fourLayerMLPModel(nn.Module):
         return x
 
 # Load dataset
-dataset = joblib.load("data/coremof/homology.mix.per_vol.pkl")
+dataset = joblib.load("data/coremof/homology.mof.per_vol.pkl")
 sample_target = dataset[0][1]
 target_dim = sample_target.shape[-1] if hasattr(sample_target, "shape") and len(sample_target.shape) > 0 else 1
 
-# # MOF hyperparameters
-# LEARNING_RATE = 0.0025241670482732954
-# FC1_OUT_FEATURES = 256
-# FC2_OUT_FEATURES = 16
-# FC3_OUT_FEATURES = 256
-# DROPOUT_RATE = 0.3535600911599929
-# TARGET_FEATURES = target_dim
-# #Best parameters: {'fc1_out_features': 256, 'fc2_out_features': 16, 'fc3_out_features': 256, 'dropout_rate': 0.3535600911599929, 'lr': 0.0025241670482732954}
-
-# MIX hyperparameters
-LEARNING_RATE = 0.0010089543599320536
+# MOF hyperparameters
+LEARNING_RATE = 0.0025241670482732954
 FC1_OUT_FEATURES = 256
-FC2_OUT_FEATURES = 128
+FC2_OUT_FEATURES = 16
 FC3_OUT_FEATURES = 256
-DROPOUT_RATE = 0.19650139633057628
+DROPOUT_RATE = 0.3535600911599929
 TARGET_FEATURES = target_dim
-# Best parameters: {'fc1_out_features': 256, 'fc2_out_features': 128, 'fc3_out_features': 256, 'dropout_rate': 0.19650139633057628, 'lr': 0.0010089543599320536}
+#Best parameters: {'fc1_out_features': 256, 'fc2_out_features': 16, 'fc3_out_features': 256, 'dropout_rate': 0.3535600911599929, 'lr': 0.0025241670482732954}
+
+# # MIX hyperparameters
+# LEARNING_RATE = 0.0010089543599320536
+# FC1_OUT_FEATURES = 256
+# FC2_OUT_FEATURES = 128
+# FC3_OUT_FEATURES = 256
+# DROPOUT_RATE = 0.19650139633057628
+# TARGET_FEATURES = target_dim
+# # Best parameters: {'fc1_out_features': 256, 'fc2_out_features': 128, 'fc3_out_features': 256, 'dropout_rate': 0.19650139633057628, 'lr': 0.0010089543599320536}
 
 # # Zeolite hyperparameters
 # LEARNING_RATE = 0.008967674627103834
@@ -315,11 +315,11 @@ with torch.no_grad():
 test_pred = torch.cat(test_preds, dim=0)
 test_true = torch.cat(test_targets, dim=0)
 
-# # ====== Only applied in MOF N2 dataset ======
-# CM3PERCM3_TO_GL = 1.24915
-# test_pred = test_pred * CM3PERCM3_TO_GL
-# test_true = test_true * CM3PERCM3_TO_GL
-# # ====== End of MOF N2 adjustment ======
+# ====== Only applied in MOF N2 dataset ======
+CM3PERCM3_TO_GL = 1.24915
+test_pred = test_pred * CM3PERCM3_TO_GL
+test_true = test_true * CM3PERCM3_TO_GL
+# ====== End of MOF N2 adjustment ======
 
 dens_tensor = torch.cat(test_densities, dim=0)
 

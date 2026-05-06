@@ -10,7 +10,9 @@
 /datasets
 # /figures
 /benchmarks/training_results*
-
+benchmarks/moformer_tokenizer/__pycache__
+scripts/net/.ipynb_checkpoints
+scripts/net/__pycache__
 
 /graphs*
 
@@ -25,3 +27,7 @@
 /test_scripts
 /training_results
 /designed_MOFs
+/scripts/_net
+
+# ignore all __pycache__ folders
+**/__pycache__/

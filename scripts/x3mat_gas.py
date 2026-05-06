@@ -3,7 +3,6 @@ import argparse
 import json
 import os
 
-# ============ 确定性设置 (必须在导入torch之前) ============
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 os.environ["PYTHONHASHSEED"] = "42"
 
@@ -16,7 +15,6 @@ import numpy as np
 import pytorch_lightning as pl
 import torch
 
-# 启用PyTorch全局确定性模式
 torch.use_deterministic_algorithms(True, warn_only=True)
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
@@ -47,10 +45,9 @@ TEST_RATIO = 0.15
 TRAIN_SITE_BATCH_SIZE = 128
 EVAL_SITE_BATCH_SIZE = 128
 DEFAULT_MIN_LR = 2e-4
-DEFAULT_WARMUP_EPOCHS = 0
-DEFAULT_NORM_EPOCHS = 0  # 预训练阶段使用 MinMax 归一化的 epoch 数
+DEFAULT_REWRITE_EPOCHS = 100
 TEST_GAP_ANGSTROM = 1.0
-inp_features_len = 2
+inp_features_len = 79 # should be number of elements in dataset
 
 DEFAULT_MODEL_CONFIG = {
     "num_atoms": inp_features_len,
@@ -85,71 +82,14 @@ DEFAULT_MODEL_CONFIG = {
     "use_gate_act": True,        
     "use_grid_mlp": False,     
     "use_sep_s2_act": False,
-    "direct_ffn": True,     # 使用UMA风格的GridAtomwise FFN
+    "direct_ffn": True,     
     "sort_edges": True,
-    "envelope_cutoff": 12,
+    "envelope_cutoff": None,
     "alpha_drop": 0.0,
     "drop_path_rate": 0.0,
     "proj_drop": 0.0,
     "weight_init": "uniform",
-    "avg_degree": 5, 
-    "energy_scale": 1
 }
-
-
-# DEFAULT_MODEL_CONFIG = {
-#     "num_atoms": inp_features_len,
-#     "bond_feat_dim": 1,
-#     "num_targets": 1,
-#     "use_pbc": False,
-#     "regress_forces": False,
-#     "otf_graph": True,
-#     "max_neighbors": 80, # 20
-#     "max_radius": 32.0, # 12
-#     "max_num_elements": inp_features_len,
-#     "num_layers": 2, # 12
-#     "sphere_channels": 24, # 128
-#     "attn_hidden_channels": 16,  # 64 [64, 96] This determines the hidden size of message passing. Do not necessarily use 96.
-#     "num_heads": 4, # 16
-#     "attn_alpha_channels": 16,  # 64 Not used when `use_s2_act_attn` is True.
-#     "attn_value_channels": 8, # 16
-#     "ffn_hidden_channels": 32, # 128
-#     "norm_type": "layer_norm_sh",  # ['rms_norm_sh', 'layer_norm', 'layer_norm_sh']
-#     "lmax_list": [3], # [6]
-#     "mmax_list": [2],
-#     # "grid_resolution": 14,  # 18 [18, 16, 14, None] For `None`, simply comment this line.
-#     "num_sphere_samples": 256, # 128
-#     "edge_channels": 24, # 128
-#     "use_atom_edge_embedding": True,
-#     "share_atom_edge_embedding": False,  # If `True`, `use_atom_edge_embedding` must be `True` and the atom edge embedding will be shared across all blocks.
-#     "distance_function": "gaussian",
-#     "num_distance_basis": 512,  # not used
-#     "attn_activation": "silu",
-#     "use_s2_act_attn": False,  # [False, True] Switch between attention after S2 activation or the original EquiformerV1 attention.
-#     "use_attn_renorm": True,  # Attention re-normalization. Used for ablation study.
-#     "ffn_activation": "silu",  # ['silu', 'swiglu']
-#     "use_gate_act": False,  # [True, False] Switch between gate activation and S2 activation
-#     "use_grid_mlp": False,  # True [False, True] If `True`, use projecting to grids and performing MLPs for FFNs.
-#     "use_sep_s2_act": True,  # Separable S2 activation. Used for ablation study.
-#     "alpha_drop": 0.2,  # [0.0, 0.1]
-#     "drop_path_rate": 0.05,  # [0.0, 0.05]
-#     "proj_drop": 0.0,
-#     "weight_init": "uniform",  # ['uniform', 'normal']
-#     # "use_uma_grid_mlp": True,     # 使用UMA风格的GridAtomwise FFN
-# }
-
-# root_dir = "checkpoints/x3mat_mof/20251214-195150/"
-
-# DEFAULT_MODEL_CONFIG = json.loads(open(os.path.join(root_dir, "config.json")).read())
-
-# # DEFAULT_MODEL_CONFIG["env_cutoff"] = 12 # window size
-# DEFAULT_MODEL_CONFIG["max_neighbors"] = 2048 # larger neighbor lists for complicated COREMOF datasets
-# DEFAULT_MODEL_CONFIG["max_num_elements"] = inp_features_len 
-# DEFAULT_MODEL_CONFIG["num_atoms"] = inp_features_len 
-# DEFAULT_MODEL_CONFIG["use_uma_grid_mlp"] = True 
-# DEFAULT_MODEL_CONFIG["use_gate_act"] = True 
-# DEFAULT_MODEL_CONFIG["use_sep_s2_act"] = False
-
 
 def _single_sample(batch):
     if len(batch) != 1:
@@ -171,12 +111,8 @@ class EquiformerEnergyModule(LightningModule):
         site_radius: float,
         site_max_neighbors: int,
         test_gap: float,
-        warmup_epochs: int,
+        rewrite_epochs: int,
         dataset=None,  # Reference to dataset for get_structure_by_name
-        norm_epochs: int = 0,
-        target_min: Optional[torch.Tensor] = None,
-        target_max: Optional[torch.Tensor] = None,
-        weight_decay: float = 0,
         grad_clip_norm: float = 0.0,
     ):
         super().__init__()
@@ -185,7 +121,6 @@ class EquiformerEnergyModule(LightningModule):
         self.lr = lr
         self.min_lr = min_lr
         self.max_epochs = max_epochs
-        self.weight_decay = weight_decay
         self.grad_clip_norm = grad_clip_norm
         self.train_site_batch_size = train_site_batch_size
         self.eval_site_batch_size = eval_site_batch_size
@@ -194,8 +129,7 @@ class EquiformerEnergyModule(LightningModule):
         self.site_radius = site_radius
         self.site_max_neighbors = site_max_neighbors
         self.test_gap = test_gap
-        self.warmup_epochs = warmup_epochs
-        self.norm_epochs = norm_epochs
+        self.rewrite_epochs = rewrite_epochs
         self.model = EquiformerV2_OC20(**model_config)
         self.criterion = nn.MSELoss()
         self.test_preds: list[torch.Tensor] = []
@@ -205,16 +139,6 @@ class EquiformerEnergyModule(LightningModule):
 
         print(self.model)
 
-        # MinMax normalization stats for preconditioning
-        if target_min is not None:
-            self.register_buffer("target_min", target_min.clone())
-        else:
-            self.register_buffer("target_min", torch.tensor([0.0]))
-        if target_max is not None:
-            self.register_buffer("target_max", target_max.clone())
-        else:
-            self.register_buffer("target_max", torch.tensor([1.0]))
-
         if gas_mol_mass is None:
             raise ValueError("gas_mol_mass must be provided for per-gram metrics.")
         gas_tensor = torch.as_tensor(gas_mol_mass, dtype=torch.float32)
@@ -222,97 +146,13 @@ class EquiformerEnergyModule(LightningModule):
             gas_tensor = gas_tensor.view(1)
         self.gas_mol_mass = gas_tensor
 
-    def _is_norm_phase(self) -> bool:
-        """Check if we are in the normalization preconditioning phase."""
-        return self.norm_epochs > 0 and self.current_epoch < self.norm_epochs
-
-    def _normalize_target(self, target: torch.Tensor) -> torch.Tensor:
-        """Apply MinMax normalization to target."""
-        t_min = self.target_min.to(target.device)
-        t_max = self.target_max.to(target.device)
-        scale = t_max - t_min
-        scale = torch.where(scale.abs() < 1e-8, torch.ones_like(scale), scale)
-        return (target - t_min) / scale
-
-    def _denormalize_pred(self, pred: torch.Tensor) -> torch.Tensor:
-        """Reverse MinMax normalization on prediction."""
-        t_min = self.target_min.to(pred.device)
-        t_max = self.target_max.to(pred.device)
-        scale = t_max - t_min
-        return pred * scale + t_min
-
     def forward(self, batch):
         return self.model(batch)
 
 
-    def _param_groups_weight_decay(self):
-        decay, no_decay = [], []
-        decay_names, no_decay_names = [], []
-    
-        for name, p in self.named_parameters():
-            if not p.requires_grad:
-                continue
-    
-            lname = name.lower()
-    
-            # --- always no decay ---
-            if name.endswith(".bias") or lname.endswith("bias"):
-                no_decay.append(p); no_decay_names.append(name); continue
-    
-            # 1D params: safest blanket rule (norm scales, gates, etc.)
-            if p.ndim == 1:
-                no_decay.append(p); no_decay_names.append(name); continue
-    
-            # norms
-            if ("norm" in lname) or ("layernorm" in lname) or ("rmsnorm" in lname):
-                no_decay.append(p); no_decay_names.append(name); continue
-    
-            # embeddings
-            if "embedding" in lname:
-                no_decay.append(p); no_decay_names.append(name); continue
-    
-            # regression head
-            if lname.startswith("energy_head.") or ".energy_head." in lname:
-                no_decay.append(p); no_decay_names.append(name); continue
-    
-            # --- Equivariant-specific exclusions (your missing part) ---
-            # gating / mixing matrices in attention
-            if "alpha_dot" in lname or "lambda_mix" in lname:
-                no_decay.append(p); no_decay_names.append(name); continue
-    
-            # SO3_LinearV2 / projection coupling weights (often sensitive)
-            # (keeps proj.bias in no_decay already via bias rule)
-            if ".proj." in lname:
-                no_decay.append(p); no_decay_names.append(name); continue
-    
-            # otherwise decay
-            decay.append(p); decay_names.append(name)
-    
-        # DEBUG
-        if getattr(self, "global_rank", 0) == 0:
-            print("\n[Weight Decay Debug]")
-            print(f"  decay     : {len(decay)} tensors")
-            print(f"  no_decay  : {len(no_decay)} tensors")
-            print("\n  decay (first 50):")
-            for n in sorted(decay_names)[:50]:
-                print(f"    {n}")
-            print("\n  no_decay (first 50):")
-            for n in sorted(no_decay_names)[:50]:
-                print(f"    {n}")
-            print()
-    
-        return [
-            {"params": decay, "weight_decay": float(self.weight_decay)},
-            {"params": no_decay, "weight_decay": 0.0},
-        ]
-
-
-
-
     def configure_optimizers(self):
-        # >>> use AdamW with proper weight decay grouping
-        optimizer = torch.optim.AdamW(
-            self._param_groups_weight_decay(),
+        optimizer = torch.optim.Adam(
+            self.parameters(),
             lr=self.lr,
             betas=(0.9, 0.999),
             eps=1e-8,
@@ -388,7 +228,6 @@ class EquiformerEnergyModule(LightningModule):
         site_graphs: list[Data] = []
         for coords, elements in zip(neighbors_coords, neighbors_elements):
             if len(elements) < 3:
-                # Skip vacuum sites (they contribute 0 to the sum)
                 continue
             
             positions = np.asarray(coords, dtype=np.float64)
@@ -420,7 +259,7 @@ class EquiformerEnergyModule(LightningModule):
         density = float(structure.density)
         if not (density > 0):
             raise ValueError("Computed density is non-positive.")
-        # Return total_points for correct averaging (vacuum sites implicitly = 0)
+
         return site_graphs, density, total_points
 
     def _generate_sites_from_cif(self, cif_text: str, gap: float):
@@ -429,15 +268,15 @@ class EquiformerEnergyModule(LightningModule):
         site_graphs, density, total_points = self._build_sites_from_points(structure, points)
         return site_graphs, density, total_points
 
-    def _generate_sites_random(self, cif_text: str, gap: int, amplitude: float):
+    def _generate_sites_random(self, cif_text: str, gap: float, amplitude: float):
         structure = self._structure_from_cif(cif_text)
-        points = get_rattle_points(structure, gap, amplitude=gap)
+        points = get_rattle_points(structure, gap, amplitude=amplitude)
         site_graphs, density, total_points = self._build_sites_from_points(structure, points)
         return site_graphs, density, total_points
 
     def _generate_sites_random_from_structure(self, structure: Structure, gap: float, amplitude: float):
-        """Generate random sites directly from a pre-shrunk Structure (faster warmup)."""
-        points = get_rattle_points(structure, gap, amplitude=gap)
+        """Generate random sites directly from a pre-shrunk Structure (faster rewrite)."""
+        points = get_rattle_points(structure, gap, amplitude=amplitude)
         site_graphs, density, total_points = self._build_sites_from_points(structure, points)
         return site_graphs, density, total_points
 
@@ -456,7 +295,7 @@ class EquiformerEnergyModule(LightningModule):
 
         if regenerate_from_cif:
             if not is_test:
-                # Training warmup: get structure from dataset cache by name
+                # Training rewrite: get structure from dataset cache by name
                 structure = None
                 name = getattr(sample, "name", None)
                 if isinstance(name, list):
@@ -484,14 +323,10 @@ class EquiformerEnergyModule(LightningModule):
                 site_graphs, density_val, total_points = self._generate_sites_from_cif(
                     cif_text, regen_gap
                 )
-            # Use total_points (includes vacuum sites) for correct averaging
-            site_len = total_points
         else:
             data = sample.to(self.device)
             site_graphs = self._split_sites(data)
             density_val = getattr(data, "density", None)
-            # structure_sites_length includes vacuum sites from preprocessing
-            site_len = int(getattr(data, "structure_sites_length", len(site_graphs)))
 
         if not site_graphs:
             raise ValueError("Sample contains no valid sites.")
@@ -509,9 +344,8 @@ class EquiformerEnergyModule(LightningModule):
 
         # site_preds: (total_sites, num_targets)
         site_preds = torch.cat(preds, dim=0)
-        # site_len = len(site_graphs)
-        # Average over sites for each target dimension separately
-        # pred: (num_targets,) - mean of all sites for each gas
+        site_len = len(site_graphs)
+
         pred = site_preds.sum(dim=0) / float(site_len)
         target = sample.y.view(-1).to(self.device)
 
@@ -524,7 +358,7 @@ class EquiformerEnergyModule(LightningModule):
         return pred.view(-1), target, density_tensor
 
     def training_step(self, batch: Data, batch_idx: int):
-        regenerate = self.current_epoch < self.warmup_epochs
+        regenerate = self.current_epoch < self.rewrite_epochs
         is_test = False
         pred, target, _ = self._predict_single(
             batch,
@@ -533,70 +367,24 @@ class EquiformerEnergyModule(LightningModule):
             is_test=is_test,
         )
 
-        # Preconditioning: use normalized target during norm_epochs
-        if self._is_norm_phase():
-            norm_target = self._normalize_target(target)
-            loss = self.criterion(pred, norm_target)
-            # Compute denormalized loss for logging (not used in backward)
-            with torch.no_grad():
-                denorm_pred = self._denormalize_pred(pred)
-                denorm_loss = self.criterion(denorm_pred, target)
-            self.log(
-                "train_loss",
-                denorm_loss,
-                on_step=False,
-                on_epoch=True,
-                prog_bar=True,
-                sync_dist=True,
-                batch_size=1,
-            )
-            self.log(
-                "train_norm_loss",
-                loss,
-                on_step=False,
-                on_epoch=True,
-                prog_bar=False,
-                sync_dist=True,
-                batch_size=1,
-            )
-        else:
-            loss = self.criterion(pred, target)
-            # batch_size=1: each step processes one structure, not the number of sites
-            self.log(
-                "train_loss",
-                loss,
-                on_step=False,
-                on_epoch=True,
-                prog_bar=True,
-                sync_dist=True,
-                batch_size=1,
-            )
+        loss = self.criterion(pred, target)
+        # batch_size=1: each step processes one structure, not the number of sites
+        self.log(
+            "train_loss",
+            loss,
+            on_step=False,
+            on_epoch=True,
+            prog_bar=True,
+            sync_dist=True,
+            batch_size=1,
+        )
         return loss
 
     def validation_step(self, batch: Data, batch_idx: int):
         pred, target, _ = self._predict_single(batch, self.eval_site_batch_size)
 
-        # During norm phase, model outputs normalized predictions
-        if self._is_norm_phase():
-            # Denormalize prediction for real-scale metrics (used for checkpoint)
-            denorm_pred = self._denormalize_pred(pred)
-            loss = self.criterion(denorm_pred, target)
-            mae = torch.abs(denorm_pred - target).mean()
-            # Also log normalized loss for reference
-            norm_target = self._normalize_target(target)
-            norm_loss = self.criterion(pred, norm_target)
-            self.log(
-                "val_norm_loss",
-                norm_loss,
-                on_step=False,
-                on_epoch=True,
-                prog_bar=False,
-                sync_dist=True,
-                batch_size=1,
-            )
-        else:
-            loss = self.criterion(pred, target)
-            mae = torch.abs(pred - target).mean()
+        loss = self.criterion(pred, target)
+        mae = torch.abs(pred - target).mean()
 
         # batch_size=1: each step processes one structure, not the number of sites
         self.log(
@@ -788,9 +576,6 @@ class MOFDataModule(pl.LightningDataModule):
         self.train_data = None
         self.val_data = None
         self.test_data = None
-        # Target normalization statistics (computed from training set)
-        self.target_min: Optional[torch.Tensor] = None
-        self.target_max: Optional[torch.Tensor] = None
 
     def setup(self, stage: Optional[str] = None):
         if self.train_data is not None:
@@ -836,38 +621,6 @@ class MOFDataModule(pl.LightningDataModule):
             [train_len, val_len],
             generator=generator_trainval,
         )
-
-        # Compute target statistics from training set for MinMax normalization
-        self._compute_target_stats()
-
-    def _compute_target_stats(self):
-        """Compute min/max of targets from training set for normalization."""
-        if self.train_data is None:
-            return
-
-        all_targets = []
-        for sample in self.train_data:
-            if hasattr(sample, "y"):
-                all_targets.append(sample.y.view(-1))
-
-        if not all_targets:
-            return
-
-        targets = torch.cat(all_targets, dim=0)
-        # Per-dimension min/max for multi-target support
-        target_dim = all_targets[0].numel()
-        if target_dim > 1:
-            # Stack and compute per-dimension
-            stacked = torch.stack([t for t in all_targets], dim=0)  # (N, D)
-            self.target_min = stacked.min(dim=0).values
-            self.target_max = stacked.max(dim=0).values
-        else:
-            self.target_min = targets.min().view(1)
-            self.target_max = targets.max().view(1)
-
-        print(f"[MOFDataModule] Target stats from training set:")
-        print(f"  min: {self.target_min.tolist()}")
-        print(f"  max: {self.target_max.tolist()}")
 
     def _build_loader(self, subset, shuffle: bool):
         return DataLoader(
@@ -920,24 +673,12 @@ class WandbCallback(Callback):
 
         metrics = trainer.callback_metrics
         epoch = trainer.current_epoch
-        # Check if in normalization phase
-        is_norm_phase = (
-            hasattr(pl_module, "norm_epochs")
-            and pl_module.norm_epochs > 0
-            and epoch < pl_module.norm_epochs
-        )
         log_payload = {
             "Epoch": epoch,
             "Train_Loss": float(metrics.get("train_loss", torch.tensor(float("nan")))),
             "Val_Loss": float(metrics.get("val_loss", torch.tensor(float("nan")))),
             "Val_MAE": float(metrics.get("val_mae", torch.tensor(float("nan")))),
-            "Is_Norm_Phase": int(is_norm_phase),
         }
-        # Add norm-phase specific metrics if available
-        if "train_norm_loss" in metrics:
-            log_payload["Train_Norm_Loss"] = float(metrics.get("train_norm_loss"))
-        if "val_norm_loss" in metrics:
-            log_payload["Val_Norm_Loss"] = float(metrics.get("val_norm_loss"))
         wandb.log(log_payload)
         print(log_payload)
 
@@ -1058,9 +799,9 @@ def parse_args():
         help="Sampling gap (Å) for regenerating CIF inputs during testing.",
     )
     parser.add_argument(
-        "--warmup-epochs",
+        "--rewrite-epochs",
         type=int,
-        default=DEFAULT_WARMUP_EPOCHS,
+        default=DEFAULT_REWRITE_EPOCHS,
         help="Number of initial epochs that regenerate training samples on-the-fly.",
     )
     parser.add_argument(
@@ -1068,12 +809,6 @@ def parse_args():
         type=int,
         default=None,
         help="Number of random samples to use for ablation experiments. If None, use full dataset.",
-    )
-    parser.add_argument(
-        "--norm-epochs",
-        type=int,
-        default=DEFAULT_NORM_EPOCHS,
-        help="Number of epochs for preconditioning with MinMax normalized targets. Set to 0 to disable.",
     )
     parser.add_argument(
         "--load-checkpoint",
@@ -1090,11 +825,11 @@ def parse_args():
 def main():
     args = parse_args()
     seed = args.seed
-    pl.seed_everything(42, workers=True)
+    pl.seed_everything(seed, workers=True)
     dataset = joblib.load(args.dataset_path)
     
-    # Prepare structures from CIF if warmup is enabled (for faster random site generation)
-    if args.warmup_epochs > 0 and hasattr(dataset, 'prepare_structures'):
+    # Prepare structures from CIF if rewrite is enabled (for faster random site generation)
+    if args.rewrite_epochs > 0 and hasattr(dataset, 'prepare_structures'):
         dataset.prepare_structures()
     
     model_config, target_dim = _prepare_model_config(dataset, DEFAULT_MODEL_CONFIG)
@@ -1135,7 +870,6 @@ def main():
         subset_size=args.subset_size,
         seed=seed,
     )
-    # Setup data module to compute target statistics
     data_module.setup()
 
     model = EquiformerEnergyModule(
@@ -1150,11 +884,8 @@ def main():
         site_radius=dataset_radius,
         site_max_neighbors=dataset_max_neighbors,
         test_gap=args.test_gap,
-        warmup_epochs=args.warmup_epochs,
+        rewrite_epochs=args.rewrite_epochs,
         dataset=dataset,
-        norm_epochs=args.norm_epochs,
-        target_min=data_module.target_min,
-        target_max=data_module.target_max,
     )
 
     checkpoint_callback = ModelCheckpoint(
@@ -1198,13 +929,6 @@ def main():
         best_value = float(best_mae)
     else:
         best_value = float("nan")
-
-    @rank_zero_only
-    def _write_best(mae_value: float):
-        with open("best_eqv2.txt", "w") as f:
-            f.write(str(mae_value))
-
-    _write_best(best_value)
 
 
 if __name__ == "__main__":
