@@ -22,7 +22,6 @@ def log_target(targets, scale):
 
 if __name__ == "__main__":
     target_name_dicts = pd.read_csv('data/coremof/targets_names_cifs.mof.clean.per_vol.csv')
-    # target_name_dicts = pd.read_csv('datasets/targets_names_cifs.mof.clean.csv')
     mofid_dict = pd.read_csv('data/coremof/coremof_mofid.csv')
     
     output_csv = 'data/coremof/coremof_moformer_dataset_mof.csv'

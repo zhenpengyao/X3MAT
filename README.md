@@ -15,9 +15,9 @@ X(3)MAT is a 3-D periodic space sampling method, which decomposes large nanoporo
 
 ## Enviroment setup
 
-1. Download and extract the `checkponts` folder from https://zenodo.org/records/17151796.
+1. Download and extract the `checkponts` folder from https://zenodo.org/records/20050198.
 
-2. Download and extract the `data` folder from https://zenodo.org/records/17151822.
+2. Download and extract the `data` folder from https://zenodo.org/records/20050356.
 
 3. Install the libaries:
     ```sh
@@ -53,9 +53,9 @@ X(3)MAT is a 3-D periodic space sampling method, which decomposes large nanoporo
     ```
 
 ## Usage & Scripts illustration
-`scripts/process_zeolite.ipynb`: Process the zeolite data into dataset
+`scripts/process_mof_gas.py`: Process the zeolite N2 adsorption / MOF N2 adsorption/ MOF N2+CO2 adsorption data into dataset
 
-`scripts/process_mof.ipynb`: Process the mof data into dataset
+`scripts/process_mof_bandgap.py`: Process the qmof band gap data into dataset
 
 `scripts/x3mat_{task_name}.py`: Training script of the E3MAT use in one of the task in {zeolite N2 adosprtion, MOF N2 adsorption, MOF N2+CO2 mix adsorption, QMOF BandGap}. This should be launched by `accelerate launch scripts/x3mat_{task_name}.py`. The default parameter takes up 96G*2 GPU memory (RTX-PRO6000 * 2)
 
