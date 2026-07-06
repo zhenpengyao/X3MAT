@@ -1281,10 +1281,10 @@ def main():
     # 3. Create Merged Dataset
     full_dataset = IsothermalMergedDataset(base_dataset, extra_targets)
     
-    # 4. Split: Replicate x3mat_gas.py's random_split to determine MOF assignment,
+    # 4. Split: Replicate train_x3mat_gas_adsorption.py's random_split to determine MOF assignment,
     #    then expand each MOF's assignment to all its pressure variants.
     #
-    #    Step 1: Use the SAME random_split(seed=1234) as x3mat_gas.py on the base_dataset
+    #    Step 1: Use the SAME random_split(seed=1234) as train_x3mat_gas_adsorption.py on the base_dataset
     #            to determine which MOF indices belong to test vs trainval.
     #    Step 2: Use random_split(seed=user_seed) to split trainval into train and val.
     #    Step 3: Collect MOF names for each split, then assign all pressure variants accordingly.
@@ -1293,13 +1293,13 @@ def main():
     test_len_base = int(total_base * TEST_RATIO)
     trainval_len_base = total_base - test_len_base
     
-    # Step 1: test split with fixed seed=1234 (identical to x3mat_gas.py)
+    # Step 1: test split with fixed seed=1234 (identical to train_x3mat_gas_adsorption.py)
     generator_test = torch.Generator().manual_seed(1234)
     trainval_base, test_base = random_split(
         range(total_base), [trainval_len_base, test_len_base], generator=generator_test
     )
     
-    # Step 2: train/val split with user seed (identical to x3mat_gas.py)
+    # Step 2: train/val split with user seed (identical to train_x3mat_gas_adsorption.py)
     trainval_len = len(trainval_base)
     train_len_base = int(trainval_len * TRAIN_RATIO / (TRAIN_RATIO + VAL_RATIO))
     val_len_base = trainval_len - train_len_base

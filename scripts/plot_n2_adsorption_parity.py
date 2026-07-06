@@ -1,5 +1,5 @@
 # ====
-# Parity plot for the single-gas MOF model (PL backend, see scripts/x3mat_gas.py).
+# Parity plot for the single-gas MOF model (PL backend, see scripts/train_x3mat_gas_adsorption.py).
 # Uses MOFDataModule so the test split is BYTE-IDENTICAL to training (seed=1234).
 # ====
 
@@ -28,7 +28,7 @@ torch.use_deterministic_algorithms(True, warn_only=True)
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
 
-from x3mat_gas import (  # noqa: E402
+from train_x3mat_gas_adsorption import (  # noqa: E402
     DEFAULT_MODEL_CONFIG,
     TEST_GAP_ANGSTROM,
     EquiformerEnergyModule,
@@ -213,4 +213,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

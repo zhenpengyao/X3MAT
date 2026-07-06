@@ -53,28 +53,43 @@ X(3)MAT is a 3-D periodic space sampling method, which decomposes large nanoporo
     ```
 
 ## Usage & Scripts illustration
-`scripts/process_mof_gas.py`: Process the zeolite N2 adsorption / MOF N2 adsorption/ MOF N2+CO2 adsorption data into dataset
+`scripts/prepare_gas_adsorption_site_dataset.py`: Prepare site-level datasets for zeolite N2 adsorption, MOF N2 adsorption, and MOF CO2/N2 separation.
 
-`scripts/process_mof_bandgap.py`: Process the qmof band gap data into dataset
+`scripts/prepare_bandgap_site_dataset.py`: Prepare the QMOF bandgap site-level dataset.
 
-`scripts/x3mat_{task_name}.py`: Training script of the E3MAT use in one of the task in {zeolite N2 adosprtion, MOF N2 adsorption, MOF N2+CO2 mix adsorption, QMOF BandGap}. This should be launched by `accelerate launch scripts/x3mat_{task_name}.py`. The default parameter takes up 96G*2 GPU memory (RTX-PRO6000 * 2)
+`scripts/train_x3mat_gas_adsorption.py`: Train X(3)MAT for zeolite N2 adsorption, MOF N2 adsorption, and MOF CO2/N2 separation.
 
-`scripts/{task_name}_parity_plot.py`: Script for Reproducing the parity plots for zeolite&MOF notrigen adosprtion, MOF mix adsorption and QMOF band gap prodiction tasks 
+`scripts/train_x3mat_gas_isotherm.py`: Train the X(3)MAT gas adsorption isotherm model.
 
-`scripts/dataset_distri.ipynb`: The script for showing the target distribution of the dataset in our datasets
+`scripts/train_x3mat_bandgap.py`: Train X(3)MAT for QMOF bandgap prediction.
 
-`scripts/loss_compare.ipynb`: Loss comparation between different methods
+`scripts/plot_n2_adsorption_parity.py`: Reproduce the MOF N2 adsorption parity plot.
 
-`scripts/utils.py`: Functions used for sampling, analysising the strcuture and data, and drawing the figures
+`scripts/plot_co2_n2_separation_parity.py`: Reproduce the MOF CO2/N2 separation parity plots.
+
+`scripts/plot_zeolite_n2_adsorption_parity.py`: Reproduce the zeolite N2 adsorption parity plot.
+
+`scripts/plot_bandgap_parity.py`: Reproduce the QMOF bandgap parity plot.
+
+`scripts/plot_dataset_distributions.ipynb`: Show target distributions for the datasets.
+
+`scripts/plot_qmof_data_efficiency.ipynb`: Compare QMOF bandgap performance with different training-set sizes.
+
+`scripts/utils.py`: Functions used for sampling, analyzing structures and data, and drawing figures.
 
 `scripts/data.py`: The dataset used in the methods.
 
 ### Example Applications
 
-`scripts/produce_contribution_map_conductivity.ipynb` The notebook for producing the contribution map of conductivity, help understanding the charge transport pathway  in the MOF
+`scripts/generate_site_contribution_maps.py`: Generate site-resolved contribution maps from trained X(3)MAT checkpoints.
+
+`scripts/predict_co2_n2_selectivity.py`: Predict CO2/N2 adsorption and selectivity from a trained dual-gas model.
+
+`scripts/compute_gcmc_adsorption_density.py`: Utilities for extracting local gas density from GCMC adsorption movies.
+
+`scripts/plot_conductive_site_contribution_maps.ipynb`: Produce contribution maps for conductive sites and charge-transport pathways in MOFs.
 
 
-`scripts/produce_contribution_map_mix_adsroption.ipynb` The notebook for producing the contribution map of CO2/N2/Seletivity, help understanding where is the strong CO2 seletive site in the structure
+`scripts/plot_co2_n2_separation_contribution_maps.ipynb`: Produce contribution maps for CO2 adsorption, N2 adsorption, and CO2/N2 selectivity.
 
-`scripts/summarize_strong_sites.ipynb` The notebook for generating the top N2 adsorption sites in the CoRE MOF dataset.
-
+`scripts/summarize_n2_adsorption_strong_sites.ipynb`: Generate the top N2 adsorption sites in the CoRE MOF dataset.

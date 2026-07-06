@@ -1,14 +1,14 @@
 #!/usr/bin/env python
 """
 Inference script for X3MAT dual-gas mixture adsorption model (selectivity).
-Loads a checkpoint from x3mat_gas.py (num_targets=2), reads all CIF files
+Loads a checkpoint from train_x3mat_gas_adsorption.py (num_targets=2), reads all CIF files
 from a folder, computes site-level predictions and outputs:
 1. Predicted adsorption quantities for two gases (CO2, N2)
 2. CO2/N2 selectivity ratio (y[0]/y[1]), clamped to [1e-4, 1e6]
 
 Usage:
     micromamba activate eqv2
-    python inference_selectivity.py \
+    python predict_co2_n2_selectivity.py \
         --checkpoint-dir <checkpoint_dir> \
         --cif-dir <cif_folder> \
         --output-dir <output_folder> \

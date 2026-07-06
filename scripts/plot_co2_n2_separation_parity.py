@@ -1,5 +1,5 @@
 # ====
-# Parity plot for the zeolite single-target model (PL backend, see scripts/x3mat_gas.py).
+# Parity plot for the multi-gas (CO2 / N2) MOF model (PL backend, see scripts/train_x3mat_gas_adsorption.py).
 # Uses MOFDataModule so the test split is BYTE-IDENTICAL to training (seed=1234).
 # ====
 
@@ -13,7 +13,6 @@ os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 os.environ["PYTHONHASHSEED"] = "42"
 
 import joblib
-import matplotlib.colors as colors
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -29,8 +28,9 @@ torch.use_deterministic_algorithms(True, warn_only=True)
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
 
-from x3mat_gas import (  # noqa: E402
+from train_x3mat_gas_adsorption import (  # noqa: E402
     DEFAULT_MODEL_CONFIG,
+    TEST_GAP_ANGSTROM,
     EquiformerEnergyModule,
     MOFDataModule,
     _find_best_checkpoint_path,
@@ -39,11 +39,11 @@ from x3mat_gas import (  # noqa: E402
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Parity plot for zeolite model (PL backend)."
+        description="Parity plot for multi-gas (CO2/N2) MOF model (PL backend)."
     )
     p.add_argument(
         "--dataset-path",
-        default="data/iza/dataset_zeolite_onehot_r5s3.per_vol.pkl",
+        default="data/coremof/dataset_mix_onehot_r6s4.per_vol.shrink.pkl",
     )
     p.add_argument(
         "--ckpt",
@@ -51,10 +51,13 @@ def parse_args():
         help="Path to a .ckpt file or a checkpoint directory (containing config.json).",
     )
     p.add_argument("--seed", type=int, default=1234)
-    p.add_argument("--eval-site-batch-size", type=int, default=32)
-    p.add_argument("--test-gap", type=float, default=1.0,
-                   help="Sampling gap (Å); zeolite legacy script used 1.0.")
-    p.add_argument("--out", default="figures/zeolite_y_true_vs_y_pred.svg")
+    p.add_argument("--eval-site-batch-size", type=int, default=16)
+    p.add_argument("--test-gap", type=float, default=TEST_GAP_ANGSTROM)
+    p.add_argument("--co2-limit", type=float, default=600.0)
+    p.add_argument("--n2-limit", type=float, default=None,
+                   help="If omitted, uses max(y_pred[:, 1]).")
+    p.add_argument("--out-co2", default="figures/mix_y_true_vs_y_pred_CO2.svg")
+    p.add_argument("--out-n2", default="figures/mix_y_true_vs_y_pred_N2.svg")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--limit", type=int, default=None,
                    help="Optionally cap the number of evaluated test samples (debug).")
@@ -81,7 +84,7 @@ def _build_module(ckpt_dir: Path, dataset, eval_bs: int, test_gap: float):
     model_cfg["num_targets"] = target_dim
 
     element_list = getattr(dataset, "element_lists", [])
-    radius = getattr(dataset, "radius", model_cfg.get("max_radius", 5.0))
+    radius = getattr(dataset, "radius", model_cfg.get("max_radius", 6.0))
     gas_mol_mass = getattr(dataset, "gas_mol_mass", None)
     if gas_mol_mass is None:
         raise ValueError("Dataset must carry gas_mol_mass for the PL EquiformerEnergyModule.")
@@ -104,7 +107,7 @@ def _build_module(ckpt_dir: Path, dataset, eval_bs: int, test_gap: float):
         rewrite_epochs=0,
         dataset=dataset,
     )
-    return module, model_cfg
+    return module, model_cfg, target_dim
 
 
 def _load_state(module: EquiformerEnergyModule, ckpt_file: Path):
@@ -117,6 +120,30 @@ def _load_state(module: EquiformerEnergyModule, ckpt_file: Path):
         print("       sample missing:", info.missing_keys[:5])
     if info.unexpected_keys:
         print("       sample unexpected:", info.unexpected_keys[:5])
+
+
+def _hexbin_plot(y_true, y_pred, limit, out_path):
+    extent = [0, limit, 0, limit]
+    mask = (y_pred <= limit) & (y_true <= limit)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.figure(figsize=(6, 6))
+    plt.hexbin(y_true[mask], y_pred[mask], gridsize=30, cmap="Blues",
+               alpha=0.8, bins="log", extent=extent)
+    
+    ax = plt.gca()
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.8)
+    
+    ax.tick_params(width=1.8, length=6)
+    
+    plt.xlim(0, limit)
+    plt.ylim(0, limit)
+    plt.plot([0, limit], [0, limit], color="black", linestyle="-", linewidth=1.5)
+    plt.tight_layout()
+    plt.savefig(out_path)
+    plt.close()
+    print(f"[out] wrote parity plot -> {out_path}")
 
 
 def main():
@@ -134,7 +161,11 @@ def main():
     print(f"[split] test size = {len(test_subset)}")
 
     ckpt_file, ckpt_dir = _resolve_ckpt(args.ckpt)
-    module, _ = _build_module(ckpt_dir, dataset, args.eval_site_batch_size, args.test_gap)
+    module, _, target_dim = _build_module(
+        ckpt_dir, dataset, args.eval_site_batch_size, args.test_gap
+    )
+    if target_dim != 2:
+        print(f"[warn] expected 2 targets (CO2, N2) but dataset has {target_dim}.")
     _load_state(module, ckpt_file)
 
     module.to(args.device)
@@ -160,65 +191,42 @@ def main():
                 name = getattr(sample, "name", None)
                 print(f"[warn] skip idx={i} name={name}: {e}")
                 continue
-            y_pred.append(float(pred.detach().cpu().view(-1)[0].item()))
-            y_true.append(float(target.detach().cpu().view(-1)[0].item()))
-            cif_name = getattr(sample, "name", None)
-            if isinstance(cif_name, list):
-                cif_name = cif_name[0] if cif_name else None
-            print(f"{len(y_pred)}/{len(indices)}: {cif_name}, "
-                  f"Predicted ADP: {y_pred[-1]:.4f}, True ADP: {y_true[-1]:.4f}")
+            y_pred.append(pred.detach().cpu().view(-1).numpy())
+            y_true.append(target.detach().cpu().view(-1).numpy())
 
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
+    y_true = np.stack(y_true)
+    y_pred = np.stack(y_pred)
     print("y_true.shape", y_true.shape)
     print("y_pred.shape", y_pred.shape)
 
     y_true_ = y_true
-    y_pred_ = y_pred
+    y_pred_ = np.where(y_pred < 0, 0, y_pred)
 
-    MAE = mean_absolute_error(y_true_, y_pred_)
-    R2 = r2_score(y_true_, y_pred_)
-    RMSE = root_mean_squared_error(y_true_, y_pred_)
-    MAPE = mean_absolute_percentage_error(y_true_, y_pred_)
+    MAE_CO2 = mean_absolute_error(y_true_[:, 0], y_pred_[:, 0])
+    R2_CO2 = r2_score(y_true_[:, 0], y_pred_[:, 0])
+    RMSE_CO2 = root_mean_squared_error(y_true_[:, 0], y_pred_[:, 0])
+    MAPE_CO2 = mean_absolute_percentage_error(y_true_[:, 0], y_pred_[:, 0])
 
-    print("Zeolite test set results:")
-    print(f"MAE: {MAE:.4f}, R2: {R2:.4f}, RMSE: {RMSE:.4f}, MAPE: {MAPE:.4f}")
+    MAE_N2 = mean_absolute_error(y_true_[:, 1], y_pred_[:, 1])
+    R2_N2 = r2_score(y_true_[:, 1], y_pred_[:, 1])
+    RMSE_N2 = root_mean_squared_error(y_true_[:, 1], y_pred_[:, 1])
+    MAPE_N2 = mean_absolute_percentage_error(y_true_[:, 1], y_pred_[:, 1])
 
-    cmap = plt.cm.Blues
-    cmap_colors = cmap(np.linspace(0, 1, 256))
-    cmap_colors[0] = [1, 1, 1, 1]
-    custom_cmap = colors.ListedColormap(cmap_colors)
+    MAE_overall = mean_absolute_error(y_true_.flatten(), y_pred_.flatten())
+    R2_overall = r2_score(y_true_.flatten(), y_pred_.flatten())
+    RMSE_overall = root_mean_squared_error(y_true_.flatten(), y_pred_.flatten())
+    MAPE_overall = mean_absolute_percentage_error(y_true_.flatten(), y_pred_.flatten())
 
-    # n2_limit = float(np.max(y_true_))
-    n2_limit = 10
-    grid_y = int(30 / n2_limit * float(np.max(y_pred_))) + 1 if n2_limit > 0 else 30
-    extent = [0, n2_limit, 0, n2_limit]
+    print("Mix test set results:")
+    print(f"CO2 - MAE: {MAE_CO2}, R2: {R2_CO2}, RMSE: {RMSE_CO2}, MAPE: {MAPE_CO2}")
+    print(f"N2  - MAE: {MAE_N2}, R2: {R2_N2}, RMSE: {RMSE_N2}, MAPE: {MAPE_N2}")
+    print(f"Overall - MAE: {MAE_overall}, R2: {R2_overall}, RMSE: {RMSE_overall}, MAPE: {MAPE_overall}")
 
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    n2_limit = args.n2_limit if args.n2_limit is not None else float(np.max(y_pred_[:, 1]))
 
-    plt.figure(figsize=(6, 6))
-    plt.hexbin(y_true_, y_pred_, gridsize=grid_y, cmap=custom_cmap,
-               alpha=0.8, extent=extent)
-
-
-    ax = plt.gca()
-    for spine in ax.spines.values():
-        spine.set_linewidth(1.8)
-
-    ax.tick_params(width=1.8, length=6)
-
-
-    plt.xlim(0, n2_limit)
-    plt.ylim(0, n2_limit)
-    plt.plot([0, n2_limit], [0, n2_limit], color="black", linestyle="-", linewidth=1.5)
-    plt.tight_layout()
-    plt.gcf().set_facecolor("white")
-    plt.savefig(out_path)
-    plt.close()
-    print(f"[out] wrote parity plot -> {out_path}")
+    _hexbin_plot(y_true_[:, 0], y_pred_[:, 0], args.co2_limit, args.out_co2)
+    _hexbin_plot(y_true_[:, 1], y_pred_[:, 1], n2_limit, args.out_n2)
 
 
 if __name__ == "__main__":
     main()
-
